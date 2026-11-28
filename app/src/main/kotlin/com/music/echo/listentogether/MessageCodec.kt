@@ -14,18 +14,36 @@ enum class MessageFormat {
   PROTOBUF,
 }
 
+data class EncodedMessage(val data: ByteArray, val isBinary: Boolean)
+
 class MessageCodec(
-  var format: MessageFormat = MessageFormat.JSON,
-  var compressionEnabled: Boolean = false,
+  var format: MessageFormat = MessageFormat.PROTOBUF,
+  var compressionEnabled: Boolean = true,
 ) {
   companion object {
     private const val TAG = "MessageCodec"
     private const val COMPRESSION_THRESHOLD = 100
 
+    private fun isGzipCompressed(data: ByteArray): Boolean =
+      data.size >= 2 && data[0] == 0x1f.toByte() && data[1] == 0x8b.toByte()
+
     fun detectMessageFormat(data: ByteArray): MessageFormat {
       if (data.isEmpty()) return MessageFormat.JSON
 
-      if (data[0] == '{'.code.toByte()) return MessageFormat.JSON
+      if (isGzipCompressed(data)) {
+        val decompressed =
+          try {
+            GZIPInputStream(ByteArrayInputStream(data)).use { it.readBytes() }
+          } catch (_: Exception) {
+            null
+          }
+        val firstChar = decompressed?.firstOrNull { !it.toInt().toChar().isWhitespace() }
+        if (firstChar == '{'.code.toByte()) return MessageFormat.JSON
+        return MessageFormat.PROTOBUF
+      }
+
+      val firstNonWhitespace = data.firstOrNull { !it.toInt().toChar().isWhitespace() }
+      if (firstNonWhitespace == '{'.code.toByte()) return MessageFormat.JSON
 
       return MessageFormat.PROTOBUF
     }
@@ -36,13 +54,16 @@ class MessageCodec(
     isLenient = true
   }
 
-  fun encode(msgType: String, payload: Any?): ByteArray {
-    return if (format == MessageFormat.PROTOBUF) {
-      encodeProtobuf(msgType, payload)
-    } else {
-      encodeJson(msgType, payload)
+  fun encodeFrame(msgType: String, payload: Any?): EncodedMessage {
+    // ChatPayload is not defined in listentogether.proto; send as JSON text frame so chat never crashes
+    if (format == MessageFormat.PROTOBUF && payload !is ChatPayload) {
+      return EncodedMessage(encodeProtobuf(msgType, payload), isBinary = true)
     }
+    val jsonBytes = encodeJson(msgType, payload)
+    return EncodedMessage(jsonBytes, isBinary = isGzipCompressed(jsonBytes))
   }
+
+  fun encode(msgType: String, payload: Any?): ByteArray = encodeFrame(msgType, payload).data
 
   fun decode(data: ByteArray): Pair<String, ByteArray> {
     val detectedFormat = detectMessageFormat(data)
@@ -64,7 +85,7 @@ class MessageCodec(
 
     var data = json.encodeToString(msg).toByteArray()
 
-    if (compressionEnabled && data.size > COMPRESSION_THRESHOLD) {
+    if (compressionEnabled && format == MessageFormat.JSON && data.size > COMPRESSION_THRESHOLD) {
       val compressed = compressData(data)
       if (compressed.size < data.size) {
         data = compressed
@@ -75,11 +96,8 @@ class MessageCodec(
   }
 
   private fun decodeJson(data: ByteArray): Pair<String, ByteArray> {
-
     val actualData =
-      if (
-        compressionEnabled && data.size > 2 && data[0] == 0x1f.toByte() && data[1] == 0x8b.toByte()
-      ) {
+      if (isGzipCompressed(data)) {
         decompressData(data) ?: data
       } else {
         data

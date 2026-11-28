@@ -100,6 +100,7 @@ fun ListenTogetherSettings(
   val pendingJoinRequests by viewModel.pendingJoinRequests.collectAsState()
   val logs by viewModel.logs.collectAsState()
   val blockedUsernames by viewModel.blockedUsernames.collectAsState()
+  val activeServerUrl by viewModel.activeServerUrl.collectAsState()
 
   val servers by ListenTogetherServers.serversFlow.collectAsState()
   var serverUrl by
@@ -149,11 +150,15 @@ fun ListenTogetherSettings(
       servers = servers,
       currentUrl = serverUrl,
       onSelect = { server ->
-        serverUrl = server.url
+        val normalized = ListenTogetherServers.normalizeServerUrl(server.url)
+        serverUrl = normalized
+        viewModel.switchServer(normalized)
         showServerUrlDialog = false
       },
       onUseCustom = { customUrl ->
-        serverUrl = customUrl
+        val normalized = ListenTogetherServers.normalizeServerUrl(customUrl)
+        serverUrl = normalized
+        viewModel.switchServer(normalized)
         showServerUrlDialog = false
       },
       onDismiss = { showServerUrlDialog = false },
@@ -333,7 +338,13 @@ fun ListenTogetherSettings(
       ),
     )
 
-    val selectedServer = remember(serverUrl) { ListenTogetherServers.findByUrl(serverUrl) }
+    val selectedServer =
+      remember(serverUrl, servers) { ListenTogetherServers.findByUrl(serverUrl) }
+    val activeServer =
+      remember(activeServerUrl, servers) { ListenTogetherServers.findByUrl(activeServerUrl) }
+    val isUsingFallback =
+      ListenTogetherServers.normalizeServerUrl(activeServerUrl) !=
+        ListenTogetherServers.normalizeServerUrl(serverUrl)
 
     Column(modifier = Modifier.padding(horizontal = 16.dp)) {
       Material3SettingsGroup(
@@ -341,6 +352,27 @@ fun ListenTogetherSettings(
         title = stringResource(R.string.settings),
         items =
           listOf(
+            Material3SettingsItem(
+              icon = painterResource(R.drawable.cloud),
+              title = { Text(stringResource(R.string.listen_together_choose_server)) },
+              description = {
+                val primaryLabel = selectedServer?.name ?: serverUrl
+                val subtitle =
+                  if (isUsingFallback) {
+                    "$primaryLabel (active fallback: ${activeServer?.name ?: activeServerUrl})"
+                  } else {
+                    selectedServer?.let { server ->
+                      val meta =
+                        listOf(server.location, server.operator)
+                          .filter { it.isNotBlank() }
+                          .joinToString(" • ")
+                      if (meta.isNotBlank()) "${server.name} ($meta)" else server.name
+                    } ?: serverUrl
+                  }
+                Text(subtitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+              },
+              onClick = { showServerUrlDialog = true },
+            ),
             Material3SettingsItem(
               icon = painterResource(R.drawable.person),
               title = { Text(stringResource(R.string.listen_together_blocked_users)) },
@@ -401,6 +433,17 @@ fun ListenTogetherSettings(
               onClick = {
                 if (roomState == null || role != RoomRole.GUEST) autoApproval = !autoApproval
               },
+            ),
+            Material3SettingsItem(
+              icon = painterResource(R.drawable.bug_report),
+              title = { Text(stringResource(R.string.listen_together_logs)) },
+              description = {
+                Text(
+                  if (logs.isEmpty()) stringResource(R.string.listen_together_no_logs)
+                  else "${logs.size} events recorded",
+                )
+              },
+              onClick = { showLogsDialog = true },
             ),
           ),
       )
@@ -516,7 +559,11 @@ private fun ServerChooserDialog(
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       servers.forEach { server ->
-        val isSelected = server.url == currentUrl
+        val isSelected =
+          ListenTogetherServers.normalizeServerUrl(server.url) ==
+            ListenTogetherServers.normalizeServerUrl(currentUrl)
+        val metaLine =
+          listOf(server.location, server.operator).filter { it.isNotBlank() }.joinToString(" • ")
         Card(
           modifier = Modifier.fillMaxWidth().clickable { onSelect(server) },
           shape = RoundedCornerShape(16.dp),
@@ -540,11 +587,13 @@ private fun ServerChooserDialog(
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
               )
-              Text(
-                text = "${server.location} - ${server.operator}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+              if (metaLine.isNotBlank()) {
+                Text(
+                  text = metaLine,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
               Text(
                 text = server.url,
                 style = MaterialTheme.typography.labelSmall,

@@ -58,12 +58,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Protected custom update files that must never be overwritten by upstream
+          # Protected custom update & Listen Together fix files that must never be overwritten by upstream
           PROTECTED_FILES=(
             "app/src/main/kotlin/com/music/echo/ui/screens/settings/UpdateSettings.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/updater/echomusicupdater.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/component/UpdateAvailableDialog.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/UpdateNotificationHelper.kt"
+            "app/src/main/kotlin/com/music/echo/listentogether/ListenTogetherServers.kt"
+            "app/src/main/kotlin/com/music/echo/listentogether/MessageCodec.kt"
+            "app/src/main/kotlin/com/music/echo/listentogether/ListenTogetherClient.kt"
+            "app/src/main/kotlin/com/music/echo/listentogether/ListenTogetherManager.kt"
+            "app/src/main/kotlin/com/music/echo/viewmodels/ListenTogetherViewModel.kt"
+            "app/src/main/kotlin/com/music/echo/ui/screens/ListenTogetherScreen.kt"
+            "app/src/main/kotlin/com/music/echo/ui/screens/settings/integrations/ListenTogetherSettings.kt"
             ".github/workflows/sync-upstream-and-build.yml"
           )
 
@@ -166,7 +173,7 @@ jobs:
             echo "### Upstream Sync Completed"
             echo "- **Synced upstream commit:** \`${UPSTREAM_SHORT_SHA}\`"
             echo "- **Upstream commits merged:** ${COMMIT_COUNT}"
-            echo "- **Protected files preserved:** \`UpdateSettings.kt\`, \`echomusicupdater.kt\`, \`UpdateAvailableDialog.kt\`, \`UpdateNotificationHelper.kt\`"
+            echo "- **Protected files preserved:** Custom updater + Listen Together protocol/failover fixes"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-and-release:
@@ -336,7 +343,7 @@ jobs:
             echo "- **Upstream Commit:** [\`${UPSTREAM_SHORT_SHA}\`](https://github.com/EchoMusicApp/Echo-Music/commit/${UPSTREAM_FULL_SHA})"
             echo "- **Upstream Commits Merged:** ${COMMIT_COUNT}"
             echo "- **In-App Update Source:** [\`${FORK_REPO}\`](https://github.com/${FORK_REPO}/releases)"
-            echo "- **Protected Customizations Preserved:** \`UpdateSettings.kt\`, \`echomusicupdater.kt\`, \`UpdateAvailableDialog.kt\`, \`UpdateNotificationHelper.kt\`"
+            echo "- **Protected Customizations Preserved:** Custom fork updater & Listen Together fixes"
             echo ""
             if [ -n "${CHANGELOG_B64:-}" ]; then
               echo "### Upstream Changes Included"

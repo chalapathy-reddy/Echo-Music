@@ -89,6 +89,7 @@ import echo.music.iad1tya.constants.ListenTogetherUsernameKey
 import echo.music.iad1tya.listentogether.ConnectionState
 import echo.music.iad1tya.listentogether.JoinRequestPayload
 import echo.music.iad1tya.listentogether.ListenTogetherEvent
+import echo.music.iad1tya.listentogether.ListenTogetherServers
 import echo.music.iad1tya.listentogether.SuggestionReceivedPayload
 import echo.music.iad1tya.listentogether.UserInfo
 import echo.music.iad1tya.ui.component.DefaultDialog
@@ -97,6 +98,7 @@ import echo.music.iad1tya.ui.component.Material3SettingsGroup
 import echo.music.iad1tya.ui.component.Material3SettingsItem
 import echo.music.iad1tya.ui.utils.backToMain
 import echo.music.iad1tya.utils.rememberPreference
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -116,6 +118,10 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
   val userId by listenTogetherManager.userId.collectAsState()
   val pendingJoinRequests by listenTogetherManager.pendingJoinRequests.collectAsState()
   val pendingSuggestions by listenTogetherManager.pendingSuggestions.collectAsState()
+  val activeServerUrl by listenTogetherManager.activeServerUrl.collectAsState()
+  val availableServers by ListenTogetherServers.serversFlow.collectAsState()
+  val activeServer =
+    remember(activeServerUrl, availableServers) { ListenTogetherServers.findByUrl(activeServerUrl) }
 
   val (listenTogetherInTopBar) = rememberPreference(ListenTogetherInTopBarKey, defaultValue = true)
   val shouldShowTopBar = showTopBar || listenTogetherInTopBar
@@ -141,6 +147,24 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
     }
   }
 
+  LaunchedEffect(isJoiningRoom, isCreatingRoom) {
+    if (isJoiningRoom || isCreatingRoom) {
+      delay(30_000L)
+      if ((isJoiningRoom || isCreatingRoom) && !listenTogetherManager.isInRoom) {
+        val wasJoining = isJoiningRoom
+        listenTogetherManager.cancelPendingAction()
+        isJoiningRoom = false
+        isCreatingRoom = false
+        joinErrorMessage =
+          if (wasJoining) {
+            "No response from host. Make sure both devices use the same server in Settings and the host approves your request."
+          } else {
+            "Timed out creating room. Try reconnecting or switching servers in Settings."
+          }
+      }
+    }
+  }
+
   LaunchedEffect(listenTogetherManager) {
     if (
       connectionState == ConnectionState.DISCONNECTED || connectionState == ConnectionState.ERROR
@@ -162,14 +186,49 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
         }
         is ListenTogetherEvent.JoinApproved -> {
           isJoiningRoom = false
+          isCreatingRoom = false
           joinErrorMessage = null
         }
         is ListenTogetherEvent.RoomCreated -> {
           isCreatingRoom = false
+          isJoiningRoom = false
+          joinErrorMessage = null
           val clipboard =
             context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
           val clip = android.content.ClipData.newPlainText("ListenTogetherRoom", event.roomCode)
           clipboard.setPrimaryClip(clip)
+        }
+        is ListenTogetherEvent.ServerError -> {
+          if (isJoiningRoom || isCreatingRoom || !listenTogetherManager.isInRoom) {
+            isJoiningRoom = false
+            isCreatingRoom = false
+            val serverMessage = event.message.ifBlank { event.code }
+            joinErrorMessage =
+              if (
+                event.code.contains("room_not_found", ignoreCase = true) ||
+                  serverMessage.contains("not found", ignoreCase = true)
+              ) {
+                "$invalidRoomCodeText (check that host and guest are on the same server)"
+              } else {
+                serverMessage
+              }
+          }
+        }
+        is ListenTogetherEvent.ConnectionError -> {
+          if (isJoiningRoom || isCreatingRoom || !listenTogetherManager.isInRoom) {
+            isJoiningRoom = false
+            isCreatingRoom = false
+            joinErrorMessage =
+              "Connection failed: ${event.error}. Try switching servers in Settings."
+          }
+        }
+        is ListenTogetherEvent.Disconnected -> {
+          if (isJoiningRoom || isCreatingRoom) {
+            isJoiningRoom = false
+            isCreatingRoom = false
+            joinErrorMessage =
+              "Disconnected from server before joining. Please try again or switch servers."
+          }
         }
         else -> {}
       }
@@ -191,7 +250,7 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
         selectedUserForMenu?.let { userId ->
           selectedUsername?.let { username ->
             listenTogetherManager.blockUser(username)
-            listenTogetherManager.kickUser(userId, R.string.user_blocked_by_host.toString())
+            listenTogetherManager.kickUser(userId, context.getString(R.string.user_blocked_by_host))
           }
         }
         selectedUserForMenu = null
@@ -236,6 +295,14 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
       ),
     verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
+    item {
+      ActiveServerStatusPill(
+        serverName = activeServer?.name ?: activeServerUrl,
+        connectionState = connectionState,
+        onClick = { navController.navigate("settings/integrations/listen_together") },
+      )
+    }
+
     if (connectionState == ConnectionState.CONNECTED && !isInRoom) {
       item {
         Text(
@@ -249,11 +316,11 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
     }
 
     if (isInRoom) {
-
       roomState?.let { room ->
         item {
           RoomStatusCard(
             roomCode = room.roomCode,
+            activeServerUrl = activeServerUrl,
             isHost = isHost,
             allowParticipantControl = room.allowParticipantControl,
             onAllowParticipantControlChange = { enabled ->
@@ -262,6 +329,16 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
             context = context,
             navController = navController,
           )
+        }
+
+        if (isHost && pendingJoinRequests.isNotEmpty()) {
+          item {
+            PendingJoinRequestsSection(
+              requests = pendingJoinRequests,
+              onApprove = { listenTogetherManager.approveJoin(it) },
+              onReject = { listenTogetherManager.rejectJoin(it, "Rejected by host") },
+            )
+          }
         }
 
         val connectedUsers = room.users.filter { it.isConnected }
@@ -278,16 +355,6 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
               }
             },
           )
-        }
-
-        if (isHost && pendingJoinRequests.isNotEmpty()) {
-          item {
-            PendingJoinRequestsSection(
-              requests = pendingJoinRequests,
-              onApprove = { listenTogetherManager.approveJoin(it) },
-              onReject = { listenTogetherManager.rejectJoin(it, "Rejected by host") },
-            )
-          }
         }
 
         if (isHost && pendingSuggestions.isNotEmpty()) {
@@ -318,7 +385,6 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
         }
       }
     } else {
-
       item {
         JoinCreateRoomSection(
           usernameInput = usernameInput,
@@ -326,6 +392,7 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
           roomCodeInput = roomCodeInput,
           onRoomCodeChange = { roomCodeInput = it },
           savedUsername = savedUsername,
+          connectionState = connectionState,
           isJoiningRoom = isJoiningRoom,
           isCreatingRoom = isCreatingRoom,
           joinErrorMessage = joinErrorMessage,
@@ -340,18 +407,7 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
               isCreatingRoom = true
               isJoiningRoom = false
               joinErrorMessage = null
-
-              listenTogetherManager.connect()
               listenTogetherManager.createRoom(finalUsername)
-
-              // Simulate a second click in the background to handle dropped first messages
-              coroutineScope.launch {
-                kotlinx.coroutines.delay(600)
-                if (isCreatingRoom) {
-                  listenTogetherManager.connect()
-                  listenTogetherManager.createRoom(finalUsername)
-                }
-              }
             } else {
               Toast.makeText(context, R.string.error_username_empty, Toast.LENGTH_SHORT).show()
             }
@@ -359,7 +415,7 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
           onJoinRoom = {
             val username = usernameInput.takeIf { it.isNotBlank() } ?: savedUsername
             val finalUsername = username.trim()
-            val finalRoomCode = roomCodeInput.trim()
+            val finalRoomCode = roomCodeInput.trim().uppercase()
 
             if (finalUsername.isNotBlank() && finalRoomCode.length == 8) {
               savedUsername = finalUsername
@@ -372,21 +428,16 @@ fun ListenTogetherScreen(navController: NavController, showTopBar: Boolean = fal
               isJoiningRoom = true
               isCreatingRoom = false
               joinErrorMessage = null
-
-              listenTogetherManager.connect()
               listenTogetherManager.joinRoom(finalRoomCode, finalUsername)
-
-              // Simulate a second click in the background to handle dropped first messages
-              coroutineScope.launch {
-                kotlinx.coroutines.delay(600)
-                if (isJoiningRoom) {
-                  listenTogetherManager.connect()
-                  listenTogetherManager.joinRoom(finalRoomCode, finalUsername)
-                }
-              }
             } else {
               Toast.makeText(context, R.string.error_username_empty, Toast.LENGTH_SHORT).show()
             }
+          },
+          onCancelPending = {
+            listenTogetherManager.cancelPendingAction()
+            isJoiningRoom = false
+            isCreatingRoom = false
+            joinErrorMessage = null
           },
           onFieldFocused = { coroutineScope.launch { bringIntoViewRequester.bringIntoView() } },
         )
@@ -647,8 +698,74 @@ private fun ConnectionStatusCard(
 }
 
 @Composable
+private fun ActiveServerStatusPill(
+  serverName: String,
+  connectionState: ConnectionState,
+  onClick: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surfaceContainer,
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Box(
+        modifier =
+          Modifier.size(10.dp)
+            .clip(CircleShape)
+            .background(
+              color =
+                when (connectionState) {
+                  ConnectionState.CONNECTED -> MaterialTheme.colorScheme.primary
+                  ConnectionState.CONNECTING,
+                  ConnectionState.RECONNECTING -> MaterialTheme.colorScheme.tertiary
+                  ConnectionState.ERROR -> MaterialTheme.colorScheme.error
+                  ConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.outline
+                },
+            ),
+      )
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = serverName,
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text =
+            when (connectionState) {
+              ConnectionState.CONNECTED -> stringResource(R.string.listen_together_connected)
+              ConnectionState.CONNECTING -> stringResource(R.string.listen_together_connecting)
+              ConnectionState.RECONNECTING -> stringResource(R.string.listen_together_reconnecting)
+              ConnectionState.ERROR -> stringResource(R.string.listen_together_error)
+              ConnectionState.DISCONNECTED -> stringResource(R.string.listen_together_disconnected)
+            },
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Text(
+        text = stringResource(R.string.settings),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        fontWeight = FontWeight.SemiBold,
+      )
+    }
+  }
+}
+
+@Composable
 private fun RoomStatusCard(
   roomCode: String,
+  activeServerUrl: String,
   isHost: Boolean,
   allowParticipantControl: Boolean,
   onAllowParticipantControlChange: (Boolean) -> Unit,
@@ -695,7 +812,9 @@ private fun RoomStatusCard(
       if (isHost) {
         Spacer(modifier = Modifier.height(16.dp))
         val inviteLink =
-          remember(roomCode) { "https://metroserverx.meowery.eu/listen?code=$roomCode" }
+          remember(roomCode, activeServerUrl) {
+            "${ListenTogetherServers.buildInviteBaseUrl(activeServerUrl)}/listen?code=$roomCode"
+          }
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -1019,6 +1138,7 @@ private fun JoinCreateRoomSection(
   roomCodeInput: String,
   onRoomCodeChange: (String) -> Unit,
   savedUsername: String,
+  connectionState: ConnectionState,
   isJoiningRoom: Boolean,
   isCreatingRoom: Boolean,
   joinErrorMessage: String?,
@@ -1026,6 +1146,7 @@ private fun JoinCreateRoomSection(
   bringIntoViewRequester: BringIntoViewRequester,
   onCreateRoom: () -> Unit,
   onJoinRoom: () -> Unit,
+  onCancelPending: () -> Unit,
   onFieldFocused: () -> Unit = {},
 ) {
   var selectedTab by rememberSaveable { mutableStateOf(0) }
@@ -1162,10 +1283,17 @@ private fun JoinCreateRoomSection(
       }
 
       AnimatedVisibility(
-        visible = isJoiningRoom,
+        visible = isJoiningRoom || isCreatingRoom,
         enter = fadeIn() + slideInVertically(),
         exit = fadeOut() + slideOutVertically(),
       ) {
+        val statusText =
+          when {
+            connectionState != ConnectionState.CONNECTED ->
+              stringResource(R.string.listen_together_connecting)
+            isCreatingRoom -> stringResource(R.string.creating_room)
+            else -> waitingForApprovalText
+          }
         Surface(
           modifier = Modifier.fillMaxWidth(),
           shape = RoundedCornerShape(12.dp),
@@ -1173,22 +1301,24 @@ private fun JoinCreateRoomSection(
         ) {
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
           ) {
             CircularProgressIndicator(
               modifier = Modifier.size(20.dp),
               strokeWidth = 2.dp,
               color = MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(modifier = Modifier.width(12.dp))
             Text(
-              text = waitingForApprovalText,
+              text = statusText,
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurface,
               fontWeight = FontWeight.Medium,
-              textAlign = TextAlign.Center,
+              modifier = Modifier.weight(1f),
             )
+            TextButton(onClick = onCancelPending) {
+              Text(stringResource(android.R.string.cancel))
+            }
           }
         }
       }

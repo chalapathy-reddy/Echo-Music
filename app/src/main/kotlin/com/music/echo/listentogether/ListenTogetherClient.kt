@@ -146,7 +146,6 @@ sealed class ListenTogetherEvent {
 class ListenTogetherClient @Inject constructor(private val context: Context) {
   companion object {
     private const val TAG = "ListenTogether"
-    private val DEFAULT_SERVER_URL = ListenTogetherServers.defaultServerUrl
     private const val MAX_RECONNECT_ATTEMPTS = 15
     private const val INITIAL_RECONNECT_DELAY_MS = 1000L
     private const val MAX_RECONNECT_DELAY_MS = 120000L
@@ -211,6 +210,9 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
 
   private val _rtt = MutableStateFlow(0L)
   val rtt: StateFlow<Long> = _rtt.asStateFlow()
+
+  private val _activeServerUrl = MutableStateFlow(ListenTogetherServers.defaultServerUrl)
+  val activeServerUrl: StateFlow<String> = _activeServerUrl.asStateFlow()
 
   init {
     setInstance(this)
@@ -351,12 +353,18 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
     encodeDefaults = true
   }
 
-  private val codec = MessageCodec(MessageFormat.JSON, false)
+  private val codec = MessageCodec(MessageFormat.PROTOBUF, true)
 
   @Volatile private var webSocket: WebSocket? = null
+  private val connectionId = java.util.concurrent.atomic.AtomicLong(0L)
   private var pingJob: Job? = null
+  private var reconnectJob: Job? = null
   private var pingSentTime: Long = 0L
   private var reconnectAttempts = 0
+
+  private var failoverCandidates: List<String> = emptyList()
+  private var failoverIndex: Int = 0
+  private val pendingActionLock = Any()
 
   @Volatile private var sessionToken: String? = null
   @Volatile private var storedUsername: String? = null
@@ -396,7 +404,12 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
       .build()
 
   private fun getServerUrl(): String {
-    return context.dataStore.get(ListenTogetherServerUrlKey, DEFAULT_SERVER_URL)
+    val configured = context.dataStore.get(ListenTogetherServerUrlKey, "")
+    return if (configured.isBlank()) {
+      ListenTogetherServers.defaultServerUrl
+    } else {
+      ListenTogetherServers.normalizeServerUrl(configured)
+    }
   }
 
   private fun calculateBackoffDelay(attempt: Int): Long {
@@ -426,6 +439,10 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
   }
 
   fun connect() {
+    connectInternal(overrideUrl = null, isFailoverAttempt = false)
+  }
+
+  private fun connectInternal(overrideUrl: String?, isFailoverAttempt: Boolean) {
     if (
       _connectionState.value == ConnectionState.CONNECTED ||
         _connectionState.value == ConnectionState.CONNECTING
@@ -434,22 +451,57 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
       return
     }
 
+    reconnectJob?.cancel()
+    reconnectJob = null
+
+    val targetUrl =
+      if (isFailoverAttempt && overrideUrl != null) {
+        ListenTogetherServers.normalizeServerUrl(overrideUrl)
+      } else {
+        val preferred = overrideUrl?.let { ListenTogetherServers.normalizeServerUrl(it) } ?: getServerUrl()
+        failoverCandidates = ListenTogetherServers.getFailoverCandidates(preferred)
+        failoverIndex = 0
+        preferred
+      }
+
+    if (!targetUrl.startsWith("ws://", ignoreCase = true) && !targetUrl.startsWith("wss://", ignoreCase = true)) {
+      _connectionState.value = ConnectionState.ERROR
+      log(LogLevel.ERROR, "Invalid server URL", targetUrl)
+      scope.launch {
+        _events.emit(ListenTogetherEvent.ConnectionError("Invalid server URL: $targetUrl"))
+      }
+      return
+    }
+
+    _activeServerUrl.value = targetUrl
     _connectionState.value = ConnectionState.CONNECTING
-    val serverUrl = getServerUrl()
-    log(LogLevel.INFO, "Connecting to server", serverUrl)
+    log(LogLevel.INFO, "Connecting to server", targetUrl)
 
-    codec.format = MessageFormat.JSON
-    codec.compressionEnabled = false
+    codec.format = MessageFormat.PROTOBUF
+    codec.compressionEnabled = true
 
-    val request = Request.Builder().url(serverUrl).build()
+    val request =
+      try {
+        Request.Builder().url(targetUrl).build()
+      } catch (e: Exception) {
+        _connectionState.value = ConnectionState.ERROR
+        log(LogLevel.ERROR, "Malformed server URL", e.message)
+        scope.launch {
+          _events.emit(ListenTogetherEvent.ConnectionError("Invalid server URL: ${e.message ?: targetUrl}"))
+        }
+        return
+      }
+
+    val thisConnectionId = connectionId.incrementAndGet()
 
     webSocket =
       client.newWebSocket(
         request,
         object : WebSocketListener() {
           override fun onOpen(webSocket: WebSocket, response: Response) {
-            log(LogLevel.INFO, "Connected to server")
+            if (connectionId.get() != thisConnectionId) return
             this@ListenTogetherClient.webSocket = webSocket
+            log(LogLevel.INFO, "Connected to server", targetUrl)
             _connectionState.value = ConnectionState.CONNECTED
             reconnectAttempts = 0
             startPingJob()
@@ -462,42 +514,88 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
               )
               sendMessage(MessageTypes.RECONNECT, ReconnectPayload(sessionToken!!))
             } else {
-
               executePendingAction()
             }
           }
 
           override fun onMessage(webSocket: WebSocket, text: String) {
-
+            if (connectionId.get() != thisConnectionId) return
             handleMessage(text.toByteArray())
           }
 
           override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-
+            if (connectionId.get() != thisConnectionId) return
             handleMessage(bytes.toByteArray())
           }
 
           override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (connectionId.get() != thisConnectionId) return
             log(LogLevel.INFO, "Server closing connection", "Code: $code, Reason: $reason")
             webSocket.close(1000, null)
           }
 
           override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (connectionId.get() != thisConnectionId) return
+            this@ListenTogetherClient.webSocket = null
             log(LogLevel.INFO, "Connection closed", "Code: $code, Reason: $reason")
             handleDisconnect()
           }
 
           override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            log(LogLevel.ERROR, "Connection failure", t.message)
+            if (connectionId.get() != thisConnectionId) return
+            this@ListenTogetherClient.webSocket = null
+            val httpCode = response?.code?.let { " (HTTP $it)" } ?: ""
+            log(LogLevel.ERROR, "Connection failure$httpCode", t.message)
             handleConnectionFailure(t)
           }
         },
       )
   }
 
+  fun switchServer(newServerUrl: String) {
+    val normalized = ListenTogetherServers.normalizeServerUrl(newServerUrl)
+    log(LogLevel.INFO, "Switching Listen Together server", normalized)
+    connectionId.incrementAndGet()
+    reconnectJob?.cancel()
+    reconnectJob = null
+    pingJob?.cancel()
+    pingJob = null
+
+    val oldSocket = webSocket
+    webSocket = null
+    try {
+      oldSocket?.close(1000, "Switching server")
+    } catch (_: Exception) {}
+
+    releaseWakeLock()
+    sessionToken = null
+    storedRoomCode = null
+    storedUsername = null
+    synchronized(pendingActionLock) { pendingAction = null }
+    _roomState.value = null
+    _role.value = RoomRole.NONE
+    _userId.value = null
+    _pendingJoinRequests.value = emptyList()
+    _bufferingUsers.value = emptyList()
+    clearPersistedSession()
+    reconnectAttempts = 0
+    _connectionState.value = ConnectionState.DISCONNECTED
+    _activeServerUrl.value = normalized
+
+    connectInternal(overrideUrl = normalized, isFailoverAttempt = false)
+  }
+
+  fun cancelPendingAction() {
+    synchronized(pendingActionLock) { pendingAction = null }
+  }
+
   private fun executePendingAction() {
-    val action = pendingAction ?: return
-    pendingAction = null
+    val action =
+      synchronized(pendingActionLock) {
+        val current = pendingAction ?: return
+        pendingAction = null
+        current
+      }
 
     when (action) {
       is PendingAction.CreateRoom -> {
@@ -520,17 +618,23 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
 
   fun disconnect() {
     log(LogLevel.INFO, "Disconnecting from server")
+    connectionId.incrementAndGet()
     releaseWakeLock()
+    reconnectJob?.cancel()
+    reconnectJob = null
     pingJob?.cancel()
     pingJob = null
-    webSocket?.close(1000, "User disconnected")
+    val oldSocket = webSocket
     webSocket = null
+    try {
+      oldSocket?.close(1000, "User disconnected")
+    } catch (_: Exception) {}
     _connectionState.value = ConnectionState.DISCONNECTED
 
     sessionToken = null
     storedRoomCode = null
     storedUsername = null
-    pendingAction = null
+    synchronized(pendingActionLock) { pendingAction = null }
     _roomState.value = null
     _role.value = RoomRole.NONE
     _userId.value = null
@@ -713,13 +817,13 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
     pingJob = null
 
     _connectionState.value = ConnectionState.DISCONNECTED
-    _pendingJoinRequests.value = emptyList()
     _bufferingUsers.value = emptyList()
 
     if (sessionToken != null && _roomState.value != null) {
       log(LogLevel.INFO, "Connection lost, will attempt to reconnect")
       handleConnectionFailure(Exception("Connection lost"))
     } else {
+      _pendingJoinRequests.value = emptyList()
       scope.launch { _events.emit(ListenTogetherEvent.Disconnected) }
     }
   }
@@ -728,15 +832,35 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
     pingJob?.cancel()
     pingJob = null
 
-    val shouldReconnect = sessionToken != null || _roomState.value != null || pendingAction != null
+    val hasActiveRoom = sessionToken != null || _roomState.value != null
 
     if (!isNetworkAvailable) {
       log(LogLevel.WARNING, "Connection failure, waiting for network", t.message)
       _connectionState.value = ConnectionState.DISCONNECTED
+      if (!hasActiveRoom) {
+        synchronized(pendingActionLock) { pendingAction = null }
+        scope.launch {
+          _events.emit(ListenTogetherEvent.ConnectionError("No internet connection"))
+        }
+      }
       return
     }
 
-    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS && shouldReconnect) {
+    // Before entering a room, automatically fail over to the next fallback server if current one is unreachable
+    if (!hasActiveRoom && failoverIndex + 1 < failoverCandidates.size) {
+      failoverIndex++
+      val nextUrl = failoverCandidates[failoverIndex]
+      log(
+        LogLevel.WARNING,
+        "Primary server unreachable, trying fallback",
+        "$nextUrl (${failoverIndex + 1}/${failoverCandidates.size})",
+      )
+      _connectionState.value = ConnectionState.DISCONNECTED
+      connectInternal(overrideUrl = nextUrl, isFailoverAttempt = true)
+      return
+    }
+
+    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS && hasActiveRoom) {
       reconnectAttempts++
       _connectionState.value = ConnectionState.RECONNECTING
 
@@ -749,7 +873,8 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
         "Attempt $reconnectAttempts/$MAX_RECONNECT_ATTEMPTS, waiting ${delaySeconds}s, reason: ${t.message}",
       )
 
-      scope.launch {
+      reconnectJob?.cancel()
+      reconnectJob = scope.launch {
         _events.emit(ListenTogetherEvent.Reconnecting(reconnectAttempts, MAX_RECONNECT_ATTEMPTS))
         delay(delayMs)
 
@@ -758,7 +883,7 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
             _connectionState.value == ConnectionState.DISCONNECTED
         ) {
           log(LogLevel.INFO, "Reconnecting after backoff", "Delay was ${delaySeconds}s")
-          connect()
+          connectInternal(overrideUrl = _activeServerUrl.value, isFailoverAttempt = true)
         }
       }
     } else {
@@ -778,16 +903,16 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
           )
         }
       } else {
-
         sessionToken = null
         storedRoomCode = null
         storedUsername = null
+        synchronized(pendingActionLock) { pendingAction = null }
         _roomState.value = null
         _role.value = RoomRole.NONE
         clearPersistedSession()
 
         scope.launch {
-          _events.emit(ListenTogetherEvent.ConnectionError(t.message ?: "Unknown error"))
+          _events.emit(ListenTogetherEvent.ConnectionError(t.message ?: "Unable to reach server"))
         }
       }
     }
@@ -797,12 +922,15 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
     log(LogLevel.DEBUG, "Received message", "${data.size} bytes")
 
     try {
-
       val detectedFormat = MessageCodec.detectMessageFormat(data)
       if (detectedFormat == MessageFormat.PROTOBUF && codec.format == MessageFormat.JSON) {
         codec.format = MessageFormat.PROTOBUF
         codec.compressionEnabled = true
         log(LogLevel.INFO, "Upgraded to Protobuf", "with compression")
+      } else if (detectedFormat == MessageFormat.JSON && codec.format == MessageFormat.PROTOBUF) {
+        codec.format = MessageFormat.JSON
+        codec.compressionEnabled = false
+        log(LogLevel.INFO, "Switched to JSON", "server replied in JSON")
       }
 
       val (msgType, payloadBytes) = codec.decode(data)
@@ -863,18 +991,25 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
             return
           }
 
-          _pendingJoinRequests.value += payload
+          _pendingJoinRequests.value =
+            _pendingJoinRequests.value.filterNot { it.userId == payload.userId } + payload
           log(LogLevel.INFO, "Join request received", "User: ${payload.username}")
 
           val autoApprovalEnabled = context.dataStore.get(ListenTogetherAutoApprovalKey, false)
 
           if (_role.value == RoomRole.HOST) {
             if (autoApprovalEnabled) {
-
               log(LogLevel.INFO, "Auto-approving join request", "User: ${payload.username}")
               approveJoin(payload.userId)
             } else {
-
+              scope.launch(Dispatchers.Main) {
+                Toast.makeText(
+                    context,
+                    "${payload.username} wants to join your Listen Together room",
+                    Toast.LENGTH_LONG,
+                  )
+                  .show()
+              }
               if (
                 ActivityCompat.checkSelfPermission(
                   context,
@@ -1304,10 +1439,16 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
 
   private inline fun <reified T> sendMessage(type: String, payload: T?) {
     try {
-      val data = codec.encode(type, payload)
-      log(LogLevel.DEBUG, "Sending message", "$type (${codec.format.name})")
+      val frame = codec.encodeFrame(type, payload)
+      val frameKind = if (frame.isBinary) "binary" else "text"
+      log(LogLevel.DEBUG, "Sending message", "$type (${codec.format.name}/$frameKind)")
 
-      val success = webSocket?.send(okio.ByteString.of(*data)) ?: false
+      val success =
+        if (frame.isBinary) {
+          webSocket?.send(okio.ByteString.of(*frame.data)) ?: false
+        } else {
+          webSocket?.send(frame.data.decodeToString()) ?: false
+        }
       if (!success) {
         log(LogLevel.ERROR, "Failed to send message", type)
       }
@@ -1321,7 +1462,6 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
   }
 
   fun createRoom(username: String) {
-
     clearPersistedSession()
     sessionToken = null
     storedRoomCode = null
@@ -1329,44 +1469,70 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
 
     storedUsername = username
 
-    if (_connectionState.value == ConnectionState.CONNECTED) {
+    val shouldConnect =
+      synchronized(pendingActionLock) {
+        if (_connectionState.value == ConnectionState.CONNECTED) {
+          pendingAction = null
+          false
+        } else {
+          pendingAction = PendingAction.CreateRoom(username)
+          true
+        }
+      }
+
+    if (!shouldConnect) {
       sendMessage(MessageTypes.CREATE_ROOM, CreateRoomPayload(username))
     } else {
       log(LogLevel.INFO, "Not connected, queueing create room action")
-      pendingAction = PendingAction.CreateRoom(username)
       if (
         _connectionState.value == ConnectionState.DISCONNECTED ||
-          _connectionState.value == ConnectionState.ERROR
+          _connectionState.value == ConnectionState.ERROR ||
+          _connectionState.value == ConnectionState.RECONNECTING
       ) {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _connectionState.value = ConnectionState.DISCONNECTED
         connect()
-      }
-      if (_connectionState.value == ConnectionState.CONNECTED) {
+      } else if (_connectionState.value == ConnectionState.CONNECTED) {
         executePendingAction()
       }
     }
   }
 
   fun joinRoom(roomCode: String, username: String) {
-
     clearPersistedSession()
     sessionToken = null
     storedRoomCode = null
     wasHost = false
 
+    val normalizedCode = roomCode.trim().uppercase()
     storedUsername = username
 
-    if (_connectionState.value == ConnectionState.CONNECTED) {
-      sendMessage(MessageTypes.JOIN_ROOM, JoinRoomPayload(roomCode.uppercase(), username))
+    val shouldConnect =
+      synchronized(pendingActionLock) {
+        if (_connectionState.value == ConnectionState.CONNECTED) {
+          pendingAction = null
+          false
+        } else {
+          pendingAction = PendingAction.JoinRoom(normalizedCode, username)
+          true
+        }
+      }
+
+    if (!shouldConnect) {
+      sendMessage(MessageTypes.JOIN_ROOM, JoinRoomPayload(normalizedCode, username))
     } else {
       log(LogLevel.INFO, "Not connected, queueing join room action")
-      pendingAction = PendingAction.JoinRoom(roomCode, username)
       if (
         _connectionState.value == ConnectionState.DISCONNECTED ||
-          _connectionState.value == ConnectionState.ERROR
+          _connectionState.value == ConnectionState.ERROR ||
+          _connectionState.value == ConnectionState.RECONNECTING
       ) {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _connectionState.value = ConnectionState.DISCONNECTED
         connect()
-      }
-      if (_connectionState.value == ConnectionState.CONNECTED) {
+      } else if (_connectionState.value == ConnectionState.CONNECTED) {
         executePendingAction()
       }
     }
@@ -1378,7 +1544,7 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
     sessionToken = null
     storedRoomCode = null
     storedUsername = null
-    pendingAction = null
+    synchronized(pendingActionLock) { pendingAction = null }
     _roomState.value = null
     _role.value = RoomRole.NONE
     _userId.value = null
@@ -1396,6 +1562,7 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
       return
     }
     sendMessage(MessageTypes.APPROVE_JOIN, ApproveJoinPayload(userId))
+    _pendingJoinRequests.value = _pendingJoinRequests.value.filter { it.userId != userId }
 
     joinRequestNotifications.remove(userId)?.let { notifId ->
       NotificationManagerCompat.from(context).cancel(notifId)
@@ -1595,21 +1762,27 @@ class ListenTogetherClient @Inject constructor(private val context: Context) {
 
   fun forceReconnect() {
     log(LogLevel.INFO, "Forcing reconnection to server")
+    connectionId.incrementAndGet()
     reconnectAttempts = 0
+    reconnectJob?.cancel()
+    reconnectJob = null
+    pingJob?.cancel()
+    pingJob = null
 
-    if (webSocket != null) {
+    val oldSocket = webSocket
+    webSocket = null
+    if (oldSocket != null) {
       try {
-        webSocket?.close(1000, "Forcing reconnection")
+        oldSocket.close(1000, "Forcing reconnection")
       } catch (e: Exception) {
         log(LogLevel.DEBUG, "Error closing WebSocket", e.message)
       }
-      webSocket = null
     }
 
     _connectionState.value = ConnectionState.DISCONNECTED
 
     scope.launch {
-      delay(500)
+      delay(300)
       connect()
     }
   }

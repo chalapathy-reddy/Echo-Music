@@ -61,6 +61,8 @@ constructor(
 
   private var playerConnection: PlayerConnection? = null
   private var eventCollectorJob: Job? = null
+  private var roleCollectorJob: Job? = null
+  private var roomSettingsCollectorJob: Job? = null
   private var queueObserverJob: Job? = null
   private var volumeObserverJob: Job? = null
   private var playerListenerRegistered = false
@@ -101,6 +103,7 @@ constructor(
   val blockedUsernames = client.blockedUsernames
   val pendingSuggestions = client.pendingSuggestions
   val rtt = client.rtt
+  val activeServerUrl = client.activeServerUrl
 
   val isInRoom: Boolean
     get() = client.isInRoom
@@ -370,7 +373,9 @@ constructor(
         }
         .distinctUntilChanged()
         .collect { enabled -> syncHostVolumeEnabled.value = enabled }
+    }
 
+    scope.launch {
       context.dataStore.data
         .map {
           (try {
@@ -398,10 +403,10 @@ constructor(
       }
     }
 
-    scope.launch {
+    roleCollectorJob?.cancel()
+    roleCollectorJob = scope.launch {
       role.collect { newRole ->
         try {
-          val previousRole = lastRole
           lastRole = newRole
           refreshSyncCapabilities()
         } catch (e: Exception) {
@@ -410,7 +415,8 @@ constructor(
       }
     }
 
-    scope.launch {
+    roomSettingsCollectorJob?.cancel()
+    roomSettingsCollectorJob = scope.launch {
       roomState
         .map { it?.allowParticipantControl ?: false }
         .distinctUntilChanged()
@@ -1599,6 +1605,15 @@ constructor(
   fun forceReconnect() {
     Timber.tag(TAG).d("Forcing reconnection")
     client.forceReconnect()
+  }
+
+  fun switchServer(serverUrl: String) {
+    Timber.tag(TAG).d("Switching server to $serverUrl")
+    client.switchServer(serverUrl)
+  }
+
+  fun cancelPendingAction() {
+    client.cancelPendingAction()
   }
 
   fun getPersistedRoomCode(): String? = client.getPersistedRoomCode()

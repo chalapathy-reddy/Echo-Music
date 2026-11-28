@@ -19,6 +19,7 @@ class ListenTogetherViewModel @Inject constructor(private val manager: ListenTog
   val events = manager.events
   val hasPersistedSession = manager.hasPersistedSession
   val blockedUsernames = manager.blockedUsernames
+  val activeServerUrl = manager.activeServerUrl
 
   init {
     manager.initialize()
@@ -82,5 +83,9 @@ class ListenTogetherViewModel @Inject constructor(private val manager: ListenTog
 
   fun updateRoomSettings(allowParticipantControl: Boolean) {
     manager.updateRoomSettings(allowParticipantControl)
+  }
+
+  fun switchServer(serverUrl: String) {
+    manager.switchServer(serverUrl)
   }
 }
