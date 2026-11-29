@@ -2,8 +2,8 @@ name: Daily Upstream Sync & APK Release
 
 on:
   schedule:
-    # Run twice daily at 02:00 UTC and 14:00 UTC
-    - cron: "0 2,14 * * *"
+    # Run once daily at 02:00 UTC
+    - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
       force_build:
@@ -33,6 +33,7 @@ jobs:
       should_build: ${{ steps.sync.outputs.should_build }}
       upstream_short_sha: ${{ steps.sync.outputs.upstream_short_sha }}
       upstream_full_sha: ${{ steps.sync.outputs.upstream_full_sha }}
+      last_upstream_merge_at: ${{ steps.sync.outputs.last_upstream_merge_at }}
       commit_count: ${{ steps.sync.outputs.commit_count }}
       changelog_b64: ${{ steps.sync.outputs.changelog_b64 }}
 
@@ -50,7 +51,7 @@ jobs:
           path: ~/.android/debug.keystore
           key: echo-debug-keystore-v1
 
-      - name: Fetch Upstream & Merge (Preserving Custom Updater)
+      - name: Fetch Upstream & Merge (Preserving Fork Customizations)
         id: sync
         env:
           FORCE_BUILD: ${{ inputs.force_build || false }}
@@ -58,11 +59,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Protected custom update & Listen Together fix files that must never be overwritten by upstream
+          # Protected fork customizations (updater, Listen Together fixes, CrashHandler, and workflow)
+          # that must always stay on the fork's version across upstream merges
           PROTECTED_FILES=(
             "app/src/main/kotlin/com/music/echo/ui/screens/settings/UpdateSettings.kt"
+            "app/src/main/kotlin/com/music/echo/ui/screens/settings/AboutScreen.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/updater/echomusicupdater.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/component/UpdateAvailableDialog.kt"
+            "app/src/main/kotlin/com/music/echo/echomusic/component/UpstreamSyncStatusCard.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/UpdateNotificationHelper.kt"
             "app/src/main/kotlin/com/music/echo/listentogether/ListenTogetherServers.kt"
             "app/src/main/kotlin/com/music/echo/listentogether/MessageCodec.kt"
@@ -71,6 +75,7 @@ jobs:
             "app/src/main/kotlin/com/music/echo/viewmodels/ListenTogetherViewModel.kt"
             "app/src/main/kotlin/com/music/echo/ui/screens/ListenTogetherScreen.kt"
             "app/src/main/kotlin/com/music/echo/ui/screens/settings/integrations/ListenTogetherSettings.kt"
+            "app/src/main/kotlin/com/music/echo/utils/CrashHandler.kt"
             ".github/workflows/sync-upstream-and-build.yml"
           )
 
@@ -90,6 +95,8 @@ jobs:
           if [ "$COMMIT_COUNT" -eq 0 ]; then
             echo "Already up to date with $UPSTREAM_REPO ($UPSTREAM_SHORT_SHA)."
             echo "synced=false" >> "$GITHUB_OUTPUT"
+            LAST_MERGE_AT="$(git log --grep='^chore: sync upstream Echo-Music' -n 1 --format=%cI || true)"
+            echo "last_upstream_merge_at=${LAST_MERGE_AT}" >> "$GITHUB_OUTPUT"
 
             if [ "$FORCE_BUILD" = "true" ]; then
               echo "Force build requested; proceeding to APK build and release."
@@ -148,7 +155,7 @@ jobs:
             git add -A -- .github/workflows
           fi
 
-          # Restore protected custom update files (and this sync workflow) from fork HEAD
+          # Restore all protected fork customizations from fork HEAD
           for protected in "${PROTECTED_FILES[@]}"; do
             if git cat-file -e "HEAD:${protected}" 2>/dev/null; then
               git checkout HEAD -- "$protected"
@@ -163,17 +170,29 @@ jobs:
             exit 1
           fi
 
+          # Integrity gate: verify every protected customization matches fork HEAD with zero drift
+          for protected in "${PROTECTED_FILES[@]}"; do
+            if git cat-file -e "HEAD:${protected}" 2>/dev/null; then
+              if ! git diff --cached --quiet HEAD -- "$protected" || ! git diff --quiet -- "$protected"; then
+                echo "::error::Protected file was altered during merge: ${protected}"
+                exit 1
+              fi
+            fi
+          done
+
           git commit --allow-empty -m "chore: sync upstream Echo-Music (${UPSTREAM_SHORT_SHA})"
+          LAST_MERGE_AT="$(git show -s --format=%cI HEAD)"
           git push origin "HEAD:${TARGET_BRANCH}"
 
           echo "synced=true" >> "$GITHUB_OUTPUT"
           echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "last_upstream_merge_at=${LAST_MERGE_AT}" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Upstream Sync Completed"
             echo "- **Synced upstream commit:** \`${UPSTREAM_SHORT_SHA}\`"
             echo "- **Upstream commits merged:** ${COMMIT_COUNT}"
-            echo "- **Protected files preserved:** Custom updater + Listen Together protocol/failover fixes"
+            echo "- **Protected files preserved (${#PROTECTED_FILES[@]}):** Fork updater, Listen Together fixes, CrashHandler & sync workflow"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-and-release:
@@ -194,6 +213,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_SHORT_SHA: ${{ needs.sync-upstream.outputs.upstream_short_sha }}
+          LAST_UPSTREAM_MERGE_AT: ${{ needs.sync-upstream.outputs.last_upstream_merge_at }}
           RUN_NUMBER: ${{ github.run_number }}
           FORK_REPO: ${{ github.repository }}
         run: |
@@ -211,7 +231,7 @@ jobs:
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "date_pretty=$DATE_PRETTY" >> "$GITHUB_OUTPUT"
 
-          RELEASE_TAG="$RELEASE_TAG" FORK_REPO="$FORK_REPO" python3 - <<'PY'
+          RELEASE_TAG="$RELEASE_TAG" FORK_REPO="$FORK_REPO" LAST_UPSTREAM_MERGE_AT="$LAST_UPSTREAM_MERGE_AT" UPSTREAM_SHORT_SHA="$UPSTREAM_SHORT_SHA" python3 - <<'PY'
           import os
           import re
           from pathlib import Path
@@ -221,6 +241,8 @@ jobs:
 
           fork_repo = os.environ["FORK_REPO"]
           release_tag = os.environ["RELEASE_TAG"]
+          last_merge_at = os.environ.get("LAST_UPSTREAM_MERGE_AT", "").strip()
+          upstream_sha = os.environ.get("UPSTREAM_SHORT_SHA", "").strip()
 
           content, repo_count = re.subn(
               r'const val UPDATE_GITHUB_REPO = "[^"]*"',
@@ -234,14 +256,26 @@ jobs:
               content,
               count=1,
           )
+          content, merge_at_count = re.subn(
+              r'const val LAST_UPSTREAM_MERGE_AT = "[^"]*"',
+              lambda _: f'const val LAST_UPSTREAM_MERGE_AT = "{last_merge_at}"',
+              content,
+              count=1,
+          )
+          content, merge_sha_count = re.subn(
+              r'const val LAST_UPSTREAM_MERGE_SHA = "[^"]*"',
+              lambda _: f'const val LAST_UPSTREAM_MERGE_SHA = "{upstream_sha}"',
+              content,
+              count=1,
+          )
 
-          if repo_count != 1 or tag_count != 1:
+          if repo_count != 1 or tag_count != 1 or merge_at_count != 1 or merge_sha_count != 1:
               raise RuntimeError(
-                  f"Failed to configure updater constants (repo_count={repo_count}, tag_count={tag_count})"
+                  f"Failed to configure updater constants (repo={repo_count}, tag={tag_count}, merge_at={merge_at_count}, merge_sha={merge_sha_count})"
               )
 
           updater_path.write_text(content, encoding="utf-8")
-          print(f"Configured in-app updater -> repo={fork_repo}, tag={release_tag}")
+          print(f"Configured in-app updater -> repo={fork_repo}, tag={release_tag}, last_merge={last_merge_at}, sha={upstream_sha}")
           PY
 
       - name: Set up JDK 21
@@ -343,7 +377,7 @@ jobs:
             echo "- **Upstream Commit:** [\`${UPSTREAM_SHORT_SHA}\`](https://github.com/EchoMusicApp/Echo-Music/commit/${UPSTREAM_FULL_SHA})"
             echo "- **Upstream Commits Merged:** ${COMMIT_COUNT}"
             echo "- **In-App Update Source:** [\`${FORK_REPO}\`](https://github.com/${FORK_REPO}/releases)"
-            echo "- **Protected Customizations Preserved:** Custom fork updater & Listen Together fixes"
+            echo "- **Protected Customizations Preserved:** Custom fork updater, Listen Together fixes & CrashHandler"
             echo ""
             if [ -n "${CHANGELOG_B64:-}" ]; then
               echo "### Upstream Changes Included"

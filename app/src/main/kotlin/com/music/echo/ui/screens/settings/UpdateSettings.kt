@@ -35,6 +35,7 @@ import echo.music.iad1tya.BuildConfig
 import echo.music.iad1tya.LocalPlayerAwareWindowInsets
 import echo.music.iad1tya.R
 import echo.music.iad1tya.echomusic.component.UpdateInfoDialog
+import echo.music.iad1tya.echomusic.component.UpstreamSyncStatusCard
 import echo.music.iad1tya.echomusic.updater.GITHUB_RELEASES_URL
 import echo.music.iad1tya.echomusic.updater.autoClearOldApks
 import echo.music.iad1tya.echomusic.updater.fetchLatestGitHubRelease
@@ -165,6 +166,10 @@ fun UpdateSettings(
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
     )
+
+    UpstreamSyncStatusCard()
+
+    Spacer(modifier = Modifier.height(16.dp))
 
     releaseNotes?.let { notes ->
       echo.music.iad1tya.ui.component.PreferenceGroupTitle(title = "What's New")

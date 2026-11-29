@@ -40,6 +40,7 @@ import androidx.navigation.NavController
 import echo.music.iad1tya.BuildConfig
 import echo.music.iad1tya.LocalPlayerAwareWindowInsets
 import echo.music.iad1tya.R
+import echo.music.iad1tya.echomusic.component.UpstreamSyncStatusCard
 import echo.music.iad1tya.ui.component.IconButton
 import echo.music.iad1tya.ui.component.Material3SettingsGroup
 import echo.music.iad1tya.ui.component.Material3SettingsItem
@@ -139,6 +140,8 @@ fun AboutScreen(
       verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
       item { AboutAppCard() }
+
+      item { UpstreamSyncStatusCard() }
 
       if (contributors.isNotEmpty()) {
         item {

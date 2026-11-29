@@ -105,13 +105,17 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-// Automatically set to your fork's GitHub repository (owner/repo) and release tag by the
-// sync-upstream-and-build GitHub Actions pipeline before compiling the APK.
+// Automatically set to your fork's GitHub repository (owner/repo), release tag, and last
+// automated upstream merge timestamp/SHA by the sync-upstream-and-build GitHub Actions pipeline.
 // For local builds, you may replace UPDATE_GITHUB_REPO with "<your-username>/<your-repo>".
 const val UPDATE_GITHUB_REPO = "EchoMusicApp/Echo-Music"
 const val INSTALLED_RELEASE_TAG = ""
+const val LAST_UPSTREAM_MERGE_AT = ""
+const val LAST_UPSTREAM_MERGE_SHA = ""
 const val GITHUB_RELEASES_URL = "https://github.com/$UPDATE_GITHUB_REPO/releases"
 const val GITHUB_RELEASES_API_URL = "https://api.github.com/repos/$UPDATE_GITHUB_REPO/releases"
+const val GITHUB_ACTIONS_URL = "https://github.com/$UPDATE_GITHUB_REPO/actions"
+const val GITHUB_COMMITS_API_URL = "https://api.github.com/repos/$UPDATE_GITHUB_REPO/commits"
 
 fun isReleaseNewerThanInstalled(releaseTag: String): Boolean {
   val cleanTag = releaseTag.trim()
@@ -144,6 +148,164 @@ fun fetchLatestGitHubRelease(): JSONObject? {
   }
   return firstNonDraft
 }
+
+enum class UpstreamSyncHealth {
+  FRESH,
+  STALE,
+  OFFLINE_CACHED,
+  UNAVAILABLE,
+}
+
+data class UpstreamSyncStatus(
+  val mergedAtIso: String,
+  val formattedDateTime: String,
+  val relativeTime: String,
+  val upstreamSha: String,
+  val health: UpstreamSyncHealth,
+  val isLive: Boolean,
+)
+
+private const val KEY_CACHED_UPSTREAM_MERGE_AT = "cached_upstream_merge_at"
+private const val KEY_CACHED_UPSTREAM_MERGE_SHA = "cached_upstream_merge_sha"
+private const val UPSTREAM_SYNC_COMMIT_PREFIX = "chore: sync upstream Echo-Music"
+
+fun getCachedUpstreamSyncStatus(context: Context): UpstreamSyncStatus {
+  val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  val cachedIso = prefs.getString(KEY_CACHED_UPSTREAM_MERGE_AT, "").orEmpty().trim()
+  val cachedSha = prefs.getString(KEY_CACHED_UPSTREAM_MERGE_SHA, "").orEmpty().trim()
+
+  val bestIso = cachedIso.ifBlank { LAST_UPSTREAM_MERGE_AT.trim() }
+  val bestSha = cachedSha.ifBlank { LAST_UPSTREAM_MERGE_SHA.trim() }
+
+  return buildUpstreamSyncStatus(
+    mergedAtIso = bestIso,
+    upstreamSha = bestSha,
+    isLive = false,
+  )
+}
+
+private fun saveCachedUpstreamMerge(context: Context, mergedAtIso: String, upstreamSha: String) {
+  val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  prefs.edit()
+    .putString(KEY_CACHED_UPSTREAM_MERGE_AT, mergedAtIso)
+    .putString(KEY_CACHED_UPSTREAM_MERGE_SHA, upstreamSha)
+    .apply()
+}
+
+private fun parseIsoInstant(isoTimestamp: String): java.time.Instant? {
+  val trimmed = isoTimestamp.trim()
+  if (trimmed.isEmpty()) return null
+  return try {
+    java.time.Instant.parse(trimmed)
+  } catch (_: Exception) {
+    try {
+      java.time.OffsetDateTime.parse(trimmed).toInstant()
+    } catch (_: Exception) {
+      null
+    }
+  }
+}
+
+private fun buildUpstreamSyncStatus(
+  mergedAtIso: String,
+  upstreamSha: String,
+  isLive: Boolean,
+): UpstreamSyncStatus {
+  val instant = parseIsoInstant(mergedAtIso)
+  if (instant == null) {
+    return UpstreamSyncStatus(
+      mergedAtIso = "",
+      formattedDateTime = "",
+      relativeTime = "",
+      upstreamSha = upstreamSha,
+      health = UpstreamSyncHealth.UNAVAILABLE,
+      isLive = isLive,
+    )
+  }
+
+  val localDateTime = instant.atZone(java.time.ZoneId.systemDefault())
+  val formatted =
+    localDateTime.format(DateTimeFormatter.ofPattern("d MMM yyyy, h:mm a"))
+  val elapsed = java.time.Duration.between(instant, java.time.Instant.now())
+  val elapsedMinutes = elapsed.toMinutes().coerceAtLeast(0L)
+  val relative =
+    when {
+      elapsedMinutes < 1L -> "Just now"
+      elapsedMinutes < 60L -> "${elapsedMinutes}m ago"
+      elapsedMinutes < 24L * 60L -> "${elapsedMinutes / 60L}h ago"
+      else -> "${elapsedMinutes / (24L * 60L)}d ago"
+    }
+
+  val health =
+    when {
+      !isLive -> UpstreamSyncHealth.OFFLINE_CACHED
+      elapsed.toHours() <= 36L -> UpstreamSyncHealth.FRESH
+      else -> UpstreamSyncHealth.STALE
+    }
+
+  return UpstreamSyncStatus(
+    mergedAtIso = mergedAtIso,
+    formattedDateTime = formatted,
+    relativeTime = relative,
+    upstreamSha = upstreamSha,
+    health = health,
+    isLive = isLive,
+  )
+}
+
+suspend fun fetchLastUpstreamMergeStatus(context: Context): UpstreamSyncStatus =
+  withContext(Dispatchers.IO) {
+    try {
+      val commitsJson =
+        openTimedStream("$GITHUB_COMMITS_API_URL?per_page=20")
+          .bufferedReader()
+          .use { it.readText() }
+      val commits = JSONArray(commitsJson)
+      val shaRegex = Regex("""\(([0-9a-fA-F]{6,12})\)""")
+
+      for (i in 0 until commits.length()) {
+        val commitObj = commits.getJSONObject(i)
+        val commitData = commitObj.optJSONObject("commit") ?: continue
+        val message = commitData.optString("message", "").trim()
+        if (message.startsWith(UPSTREAM_SYNC_COMMIT_PREFIX, ignoreCase = true)) {
+          val dateIso =
+            commitData.optJSONObject("committer")?.optString("date").orEmpty().ifBlank {
+              commitData.optJSONObject("author")?.optString("date").orEmpty()
+            }
+          val extractedSha =
+            shaRegex.find(message)?.groupValues?.getOrNull(1)
+              ?: commitObj.optString("sha", "").take(7)
+          if (dateIso.isNotBlank()) {
+            saveCachedUpstreamMerge(context, dateIso, extractedSha)
+            return@withContext buildUpstreamSyncStatus(
+              mergedAtIso = dateIso,
+              upstreamSha = extractedSha,
+              isLive = true,
+            )
+          }
+        }
+      }
+
+      // Fallback: check the latest automated sync release timestamp if no sync commit was in top 20
+      val latestRelease = fetchLatestGitHubRelease()
+      val tag = latestRelease?.optString("tag_name", "").orEmpty().trim()
+      val publishedAt = latestRelease?.optString("published_at", "").orEmpty().trim()
+      if (tag.startsWith("sync-", ignoreCase = true) && publishedAt.isNotBlank()) {
+        val parts = tag.split("-")
+        val tagSha = parts.getOrNull(2).orEmpty()
+        saveCachedUpstreamMerge(context, publishedAt, tagSha)
+        return@withContext buildUpstreamSyncStatus(
+          mergedAtIso = publishedAt,
+          upstreamSha = tagSha,
+          isLive = true,
+        )
+      }
+    } catch (e: Exception) {
+      Log.w("UpstreamSyncStatus", "Unable to fetch live upstream merge status: ${e.message}")
+    }
+
+    getCachedUpstreamSyncStatus(context)
+  }
 
 data class CachedUpdateAsset(
   val version: String,
