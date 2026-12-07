@@ -356,48 +356,102 @@ fun enqueueApkUpdateDownload(
     )
 }
 
+fun resolveInstallApkUri(context: Context, file: File): Uri {
+  val authority = "${context.packageName}.FileProvider"
+  return try {
+    FileProvider.getUriForFile(context, authority, file)
+  } catch (e: IllegalArgumentException) {
+    Log.w(
+      "UpdateInstall",
+      "APK path not mapped in FileProvider; staging in cacheDir for install: ${file.absolutePath}",
+      e,
+    )
+    val stagedFile = File(context.cacheDir, "echo_update_install.apk")
+    file.copyTo(stagedFile, overwrite = true)
+    FileProvider.getUriForFile(context, authority, stagedFile)
+  }
+}
+
 fun installDownloadedApk(
   context: Context,
   file: File,
   fallbackUrl: String?,
-  onInstallError: () -> Unit = {},
+  onInstallError: (String) -> Unit = {},
 ) {
+  if (!file.exists() || file.length() <= 0L) {
+    onInstallError("Downloaded APK file is missing or empty")
+    return
+  }
+
   try {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      if (!context.packageManager.canRequestPackageInstalls()) {
-        val intent =
-          Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-            .apply {
-              data = Uri.parse("package:${context.packageName}")
+      val canInstall =
+        try {
+          context.packageManager.canRequestPackageInstalls()
+        } catch (e: SecurityException) {
+          Log.w("UpdateInstall", "canRequestPackageInstalls() threw SecurityException; proceeding", e)
+          true
+        }
+
+      if (!canInstall) {
+        android.widget.Toast.makeText(
+            context,
+            "Allow 'Install unknown apps' for Echo Music, then return and tap Install",
+            android.widget.Toast.LENGTH_LONG,
+          )
+          .show()
+        val settingsIntent =
+          Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+            data = Uri.parse("package:${context.packageName}")
+            if (context !is android.app.Activity) {
               addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-        context.startActivity(intent)
+          }
+        context.startActivity(settingsIntent)
         return
       }
     }
-    val uri =
-      FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.FileProvider",
-        file,
-      )
-    val installIntent =
+
+    val uri = resolveInstallApkUri(context, file)
+    val viewIntent =
       Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "application/vnd.android.package-archive")
+        clipData = android.content.ClipData.newRawUri("", uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (context !is android.app.Activity) {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+        putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, context.packageName)
       }
-    ContextCompat.startActivity(context, installIntent, null)
+
+    try {
+      ContextCompat.startActivity(context, viewIntent, null)
+    } catch (_: android.content.ActivityNotFoundException) {
+      @Suppress("DEPRECATION")
+      val legacyInstallIntent =
+        Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+          data = uri
+          clipData = android.content.ClipData.newRawUri("", uri)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          if (context !is android.app.Activity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+          putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, context.packageName)
+        }
+      ContextCompat.startActivity(context, legacyInstallIntent, null)
+    }
   } catch (e: SecurityException) {
     Log.w(
       "UpdateInstall",
-      "Install permission not declared in this build; opening release download",
+      "Install permission blocked by OS; opening release download in browser",
       e,
     )
     context.safeOpenUri(fallbackUrl ?: GITHUB_RELEASES_URL)
   } catch (e: Exception) {
     Log.e("UpdateInstall", "Failed to launch APK installer", e)
-    onInstallError()
+    onInstallError(e.message ?: "Failed to launch package installer")
   }
 }
 
@@ -435,41 +489,73 @@ fun UpdateScreen(navController: NavHostController) {
   var downloadProgress by remember { mutableStateOf(0f) }
   var isDownloadComplete by remember { mutableStateOf(false) }
   var downloadedFile by remember { mutableStateOf<File?>(null) }
+  var initiatedDownloadInSession by remember { mutableStateOf(false) }
   val snackbarHostState = remember { SnackbarHostState() }
 
   val currentVersion = BuildConfig.VERSION_NAME
   val autoUpdateCheckEnabled = getAutoUpdateCheckSetting(context)
+  val activeAvailable = status as? EchoUpdateStatus.Available
 
   LaunchedEffect(Unit) { DownloadNotificationManager.initialize(context) }
 
-  DisposableEffect(Unit) {
+  DisposableEffect(activeAvailable?.version) {
+    val targetVersion = activeAvailable?.version
+    val targetApkUrl = activeAvailable?.apkUrl
+    if (targetVersion == null) {
+      return@DisposableEffect onDispose {}
+    }
+
     val liveData =
       WorkManager.getInstance(context).getWorkInfosForUniqueWorkLiveData("update_download")
     val observer =
       Observer<List<WorkInfo>> { workInfos ->
         val workInfo = workInfos.firstOrNull() ?: return@Observer
+        if (!workInfo.tags.contains("version:$targetVersion")) return@Observer
 
         when (workInfo.state) {
+          WorkInfo.State.ENQUEUED,
           WorkInfo.State.RUNNING -> {
             isDownloading = true
             downloadProgress = workInfo.progress.getFloat("progress", 0f)
           }
           WorkInfo.State.SUCCEEDED -> {
             isDownloading = false
-            isDownloadComplete = true
-            val filePath = workInfo.outputData.getString("file_path")
-            if (filePath != null) {
-              downloadedFile = File(filePath)
+            val filePath = workInfo.outputData.getString(UpdateDownloadWorker.KEY_FILE_PATH)
+            val file = filePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            if (file != null) {
+              downloadedFile = file
+              isDownloadComplete = true
+              downloadProgress = 1f
+              if (initiatedDownloadInSession) {
+                initiatedDownloadInSession = false
+                installDownloadedApk(
+                  context = context,
+                  file = file,
+                  fallbackUrl = targetApkUrl,
+                  onInstallError = { reason ->
+                    scope.launch { snackbarHostState.showSnackbar(reason) }
+                  },
+                )
+              }
+            } else {
+              isDownloadComplete = false
+              downloadedFile = null
             }
           }
           WorkInfo.State.FAILED -> {
             isDownloading = false
-            scope.launch {
-              snackbarHostState.showSnackbar(context.getString(R.string.download_failed))
+            isDownloadComplete = false
+            if (initiatedDownloadInSession) {
+              initiatedDownloadInSession = false
+              val reason =
+                workInfo.outputData.getString(UpdateDownloadWorker.KEY_ERROR_MESSAGE)
+                  ?: context.getString(R.string.download_failed)
+              scope.launch { snackbarHostState.showSnackbar(reason) }
             }
           }
           WorkInfo.State.CANCELLED -> {
             isDownloading = false
+            initiatedDownloadInSession = false
             downloadProgress = 0f
           }
           else -> {}
@@ -623,11 +709,9 @@ fun UpdateScreen(navController: NavHostController) {
                           context = context,
                           file = f,
                           fallbackUrl = currentStatus.apkUrl,
-                          onInstallError = {
+                          onInstallError = { reason ->
                             scope.launch {
-                              snackbarHostState.showSnackbar(
-                                context.getString(R.string.download_failed),
-                              )
+                              snackbarHostState.showSnackbar(reason)
                             }
                           },
                         )
@@ -637,6 +721,8 @@ fun UpdateScreen(navController: NavHostController) {
                       if (urlToDownload.isNullOrBlank()) {
                         context.safeOpenUri(GITHUB_RELEASES_URL)
                       } else {
+                        initiatedDownloadInSession = true
+                        downloadProgress = 0f
                         enqueueApkUpdateDownload(
                           context = context,
                           apkUrl = urlToDownload,

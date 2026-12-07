@@ -67,6 +67,8 @@ jobs:
             "app/src/main/kotlin/com/music/echo/ui/screens/settings/UpdateSettings.kt"
             "app/src/main/kotlin/com/music/echo/ui/screens/settings/AboutScreen.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/updater/echomusicupdater.kt"
+            "app/src/main/kotlin/com/music/echo/echomusic/updater/downloadmanager/UpdateDownloadWorker.kt"
+            "app/src/main/kotlin/com/music/echo/echomusic/updater/downloadmanager/downloadnotificationmanager.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/component/UpdateAvailableDialog.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/component/UpstreamSyncStatusCard.kt"
             "app/src/main/kotlin/com/music/echo/echomusic/UpdateNotificationHelper.kt"

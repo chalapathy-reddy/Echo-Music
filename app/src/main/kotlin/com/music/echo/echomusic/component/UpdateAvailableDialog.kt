@@ -57,6 +57,7 @@ fun UpdateAvailableDialog(
   var isDownloadComplete by remember { mutableStateOf(false) }
   var downloadedFile by remember { mutableStateOf<File?>(null) }
   var downloadError by remember { mutableStateOf<String?>(null) }
+  var initiatedDownloadInSession by remember { mutableStateOf(false) }
 
   val cachedAsset =
     remember(version, latestCachedUpdateAsset) {
@@ -71,6 +72,7 @@ fun UpdateAvailableDialog(
         val workInfo = workInfos.firstOrNull() ?: return@Observer
         if (!workInfo.tags.contains("version:$version")) return@Observer
         when (workInfo.state) {
+          WorkInfo.State.ENQUEUED,
           WorkInfo.State.RUNNING -> {
             isDownloading = true
             downloadError = null
@@ -78,19 +80,40 @@ fun UpdateAvailableDialog(
           }
           WorkInfo.State.SUCCEEDED -> {
             isDownloading = false
-            isDownloadComplete = true
-            downloadError = null
             val filePath = workInfo.outputData.getString("file_path")
-            if (filePath != null) {
-              downloadedFile = File(filePath)
+            val file = filePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            if (file != null) {
+              downloadedFile = file
+              isDownloadComplete = true
+              downloadProgress = 1f
+              downloadError = null
+              if (initiatedDownloadInSession) {
+                initiatedDownloadInSession = false
+                installDownloadedApk(
+                  context = context,
+                  file = file,
+                  fallbackUrl = cachedAsset?.apkUrl,
+                  onInstallError = { reason -> downloadError = reason },
+                )
+              }
+            } else {
+              isDownloadComplete = false
+              downloadedFile = null
             }
           }
           WorkInfo.State.FAILED -> {
             isDownloading = false
-            downloadError = context.getString(R.string.download_failed)
+            isDownloadComplete = false
+            if (initiatedDownloadInSession) {
+              initiatedDownloadInSession = false
+              downloadError =
+                workInfo.outputData.getString("error_message")
+                  ?: context.getString(R.string.download_failed)
+            }
           }
           WorkInfo.State.CANCELLED -> {
             isDownloading = false
+            initiatedDownloadInSession = false
             downloadProgress = 0f
           }
           else -> {}
@@ -269,11 +292,21 @@ fun UpdateAvailableDialog(
         }
 
         downloadError?.let { errorMessage ->
-          Text(
-            text = errorMessage,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error,
-          )
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = errorMessage,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.error,
+            )
+            TextButton(
+              onClick = {
+                context.safeOpenUri(cachedAsset?.apkUrl ?: GITHUB_RELEASES_URL)
+              },
+              contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+            ) {
+              Text(text = "Download in Browser")
+            }
+          }
         }
 
         Row(
@@ -302,7 +335,7 @@ fun UpdateAvailableDialog(
                   context = context,
                   file = file,
                   fallbackUrl = cachedAsset?.apkUrl,
-                  onInstallError = { downloadError = context.getString(R.string.download_failed) },
+                  onInstallError = { reason -> downloadError = reason },
                 )
               } else {
                 val urlToDownload = cachedAsset?.apkUrl
@@ -311,6 +344,8 @@ fun UpdateAvailableDialog(
                   context.safeOpenUri(GITHUB_RELEASES_URL)
                 } else {
                   downloadError = null
+                  downloadProgress = 0f
+                  initiatedDownloadInSession = true
                   enqueueApkUpdateDownload(
                     context = context,
                     apkUrl = urlToDownload,
