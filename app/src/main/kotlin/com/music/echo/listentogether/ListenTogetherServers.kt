@@ -1,5 +1,6 @@
 package echo.music.iad1tya.listentogether
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -7,8 +8,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 @Serializable
 data class ListenTogetherServer(
@@ -18,11 +22,49 @@ data class ListenTogetherServer(
   val operator: String,
 )
 
+class ListenTogetherServerStore(
+  private val fetcher: suspend () -> ListenTogetherServer?,
+) {
+  private val _servers = MutableStateFlow(ListenTogetherServers.FALLBACK_SERVERS)
+
+  val serversFlow: StateFlow<List<ListenTogetherServer>> = _servers
+
+  val servers: List<ListenTogetherServer>
+    get() = _servers.value
+
+  val defaultServerUrl: String
+    get() = servers.first().url
+
+  fun findByUrl(url: String): ListenTogetherServer? {
+    if (url.isBlank()) return null
+    val normalized = ListenTogetherServers.normalizeServerUrl(url)
+    return servers.firstOrNull {
+      it.url == url || ListenTogetherServers.normalizeServerUrl(it.url) == normalized
+    }
+  }
+
+  suspend fun refresh() {
+    try {
+      val remoteServer = fetcher()
+      if (remoteServer != null) {
+        _servers.value = listOf(remoteServer)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      // Keep fallback servers on refresh failure
+    }
+  }
+}
+
 object ListenTogetherServers {
   private const val SERVER_JSON_URL =
     "https://raw.githubusercontent.com/EchoMusicApp/Echo-Music/refs/heads/main/app/server.json"
+  private const val DEFAULT_PARSED_NAME = "Hugging Face Sync"
+  private const val DEFAULT_PARSED_URL = "wss://devilmi-vivi-music-listen-together.hf.space"
+  private const val DEFAULT_PARSED_LOCATION = "Global - VIVIDH"
 
-  private val builtInServers: List<ListenTogetherServer> =
+  val FALLBACK_SERVERS: List<ListenTogetherServer> =
     listOf(
       ListenTogetherServer(
         name = "Metrolist Primary",
@@ -44,7 +86,9 @@ object ListenTogetherServers {
       ),
     )
 
-  private val _servers = MutableStateFlow(builtInServers)
+  private val defaultHttpClient: OkHttpClient by lazy { OkHttpClient() }
+
+  private val _servers = MutableStateFlow(FALLBACK_SERVERS)
 
   val serversFlow: StateFlow<List<ListenTogetherServer>> = _servers
 
@@ -54,37 +98,61 @@ object ListenTogetherServers {
   init {
     GlobalScope.launch(Dispatchers.IO) {
       try {
-        val client = okhttp3.OkHttpClient()
-        val request = okhttp3.Request.Builder().url(SERVER_JSON_URL).build()
-        client.newCall(request).execute().use { response ->
-          if (!response.isSuccessful) return@use
-          response.body?.string()?.let { jsonString ->
-            val jsonObject = Json.parseToJsonElement(jsonString).jsonObject
-            val rawUrl = jsonObject["serverUrl"]?.jsonPrimitive?.content?.trim()
-            if (!rawUrl.isNullOrBlank()) {
-              val normalizedUrl = normalizeServerUrl(rawUrl)
-              val name = jsonObject["name"]?.jsonPrimitive?.content?.trim().orEmpty()
-              val region = jsonObject["region"]?.jsonPrimitive?.content?.trim().orEmpty()
-              val remoteServer =
-                ListenTogetherServer(
-                  name = name.ifBlank { "Echo Default Server" },
-                  url = normalizedUrl,
-                  location = region.ifBlank { "Global" },
-                  operator = "Echo",
-                )
-              val merged =
-                buildList {
-                    add(remoteServer)
-                    addAll(builtInServers)
-                  }
-                  .distinctBy { normalizeServerUrl(it.url) }
-              _servers.value = merged
+        val fetched = fetchServer() ?: return@launch
+        val remoteServer =
+          fetched.copy(
+            url = normalizeServerUrl(fetched.url),
+            operator = fetched.operator.ifBlank { "Echo" },
+          )
+        val merged =
+          buildList {
+              add(remoteServer)
+              addAll(FALLBACK_SERVERS)
             }
-          }
-        }
+            .distinctBy { normalizeServerUrl(it.url) }
+        _servers.value = merged
       } catch (_: Exception) {
         // Built-in primary and fallback servers remain available
       }
+    }
+  }
+
+  fun parseServer(jsonString: String): ListenTogetherServer? {
+    val trimmed = jsonString.trim()
+    if (trimmed.isEmpty()) return null
+    val jsonObject =
+      try {
+        Json.parseToJsonElement(trimmed) as? JsonObject ?: return null
+      } catch (_: Exception) {
+        return null
+      }
+
+    val name =
+      (jsonObject["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: DEFAULT_PARSED_NAME
+    val url =
+      (jsonObject["serverUrl"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: DEFAULT_PARSED_URL
+    val location =
+      (jsonObject["region"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: DEFAULT_PARSED_LOCATION
+
+    return ListenTogetherServer(
+      name = name,
+      url = url,
+      location = location,
+      operator = "",
+    )
+  }
+
+  fun fetchServer(
+    client: OkHttpClient = defaultHttpClient,
+    url: String = SERVER_JSON_URL,
+  ): ListenTogetherServer? {
+    val request = Request.Builder().url(url).build()
+    return client.newCall(request).execute().use { response ->
+      if (!response.isSuccessful) return@use null
+      response.body?.string()?.let(::parseServer)
     }
   }
 
@@ -134,7 +202,10 @@ object ListenTogetherServers {
   }
 
   fun findByUrl(url: String): ListenTogetherServer? {
+    if (url.isBlank()) return null
     val normalized = normalizeServerUrl(url)
-    return servers.firstOrNull { normalizeServerUrl(it.url) == normalized }
+    return servers.firstOrNull {
+      it.url == url || normalizeServerUrl(it.url) == normalized
+    }
   }
 }
