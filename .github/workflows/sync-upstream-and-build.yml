@@ -54,6 +54,8 @@ jobs:
       - name: Fetch Upstream & Merge (Preserving Fork Customizations)
         id: sync
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SLUG: EchoMusicApp/Echo-Music
           FORCE_BUILD: ${{ inputs.force_build || false }}
           HAS_SYNC_PAT: ${{ secrets.SYNC_PAT != '' }}
         run: |
@@ -79,9 +81,98 @@ jobs:
             ".github/workflows/sync-upstream-and-build.yml"
           )
 
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git remote remove upstream 2>/dev/null || true
           git remote add upstream "$UPSTREAM_REPO"
           git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+          # Query upstream's latest stable GitHub Release tag so APK versionName/versionCode
+          # never lags behind a published upstream release (even if main hasn't bumped yet)
+          UPSTREAM_RELEASE_TAG="$(gh api "repos/${UPSTREAM_SLUG}/releases/latest" --jq '.tag_name // ""' 2>/dev/null || true)"
+          if [ -n "$UPSTREAM_RELEASE_TAG" ]; then
+            git fetch upstream "refs/tags/${UPSTREAM_RELEASE_TAG}:refs/tags/upstream-latest-release" 2>/dev/null || true
+          fi
+
+          align_version_with_upstream_release() {
+            local mode="$1"
+            UPSTREAM_RELEASE_TAG="$UPSTREAM_RELEASE_TAG" ALIGN_MODE="$mode" python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ.get("UPSTREAM_RELEASE_TAG", "").strip()
+          mode = os.environ.get("ALIGN_MODE", "check")
+          gradle_path = Path("app/build.gradle.kts")
+
+          def parse_semver(text: str):
+              match = re.search(r'(\d+(?:\.\d+)+)', text or "")
+              if not match:
+                  return None, None
+              ver_str = match.group(1)
+              return ver_str, tuple(int(p) for p in ver_str.split("."))
+
+          def is_newer(candidate, current):
+              max_len = max(len(candidate), len(current))
+              c1 = candidate + (0,) * (max_len - len(candidate))
+              c2 = current + (0,) * (max_len - len(current))
+              return c1 > c2
+
+          tag_ver_str, tag_tuple = parse_semver(tag)
+          if not tag_ver_str or not gradle_path.exists():
+              print("unchanged")
+              raise SystemExit(0)
+
+          content = gradle_path.read_text(encoding="utf-8")
+          ver_match = re.search(r'(\bversionName\s*=\s*")([^"]+)(")', content)
+          code_match = re.search(r'(\bversionCode\s*=\s*)(\d+)', content)
+          if not ver_match or not code_match:
+              print("unchanged")
+              raise SystemExit(0)
+
+          cur_ver_str, cur_tuple = parse_semver(ver_match.group(2))
+          cur_code = int(code_match.group(2))
+          if not cur_tuple or not is_newer(tag_tuple, cur_tuple):
+              print("unchanged")
+              raise SystemExit(0)
+
+          tag_code = None
+          try:
+              tag_gradle = subprocess.check_output(
+                  ["git", "show", "refs/tags/upstream-latest-release:app/build.gradle.kts"],
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+              )
+              tag_code_match = re.search(r'\bversionCode\s*=\s*(\d+)', tag_gradle)
+              if tag_code_match:
+                  tag_code = int(tag_code_match.group(1))
+          except Exception:
+              tag_code = None
+
+          new_code = max(tag_code or 0, cur_code + 1)
+
+          if mode == "check":
+              print(f"needs_bump:{cur_ver_str}->{tag_ver_str}:{new_code}")
+              raise SystemExit(0)
+
+          updated = re.sub(
+              r'(\bversionName\s*=\s*")([^"]+)(")',
+              lambda m: f'{m.group(1)}{tag_ver_str}{m.group(3)}',
+              content,
+              count=1,
+          )
+          updated = re.sub(
+              r'(\bversionCode\s*=\s*)(\d+)',
+              lambda m: f'{m.group(1)}{new_code}',
+              updated,
+              count=1,
+          )
+          gradle_path.write_text(updated, encoding="utf-8")
+          print(f"bumped:{cur_ver_str}->{tag_ver_str}:{new_code}")
+          PY
+          }
 
           UPSTREAM_REF="upstream/$UPSTREAM_BRANCH"
           UPSTREAM_FULL_SHA="$(git rev-parse "$UPSTREAM_REF")"
@@ -93,6 +184,30 @@ jobs:
           echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
 
           if [ "$COMMIT_COUNT" -eq 0 ]; then
+            VERSION_CHECK="$(align_version_with_upstream_release check)"
+
+            if [[ "$VERSION_CHECK" == needs_bump:* ]]; then
+              VERSION_ALIGN_RESULT="$(align_version_with_upstream_release apply)"
+              echo "Upstream release ${UPSTREAM_RELEASE_TAG} is newer than app/build.gradle.kts (${VERSION_ALIGN_RESULT}); aligning version."
+              git add app/build.gradle.kts
+              git commit -m "chore: sync upstream Echo-Music (${UPSTREAM_SHORT_SHA} - ${UPSTREAM_RELEASE_TAG})"
+              LAST_MERGE_AT="$(git show -s --format=%cI HEAD)"
+              git push origin "HEAD:${TARGET_BRANCH}"
+
+              CHANGELOG_B64="$(printf '%s\n' "- Aligned APK version to latest upstream release \`${UPSTREAM_RELEASE_TAG}\` (${VERSION_ALIGN_RESULT})." | base64 -w 0)"
+              echo "synced=true" >> "$GITHUB_OUTPUT"
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "last_upstream_merge_at=${LAST_MERGE_AT}" >> "$GITHUB_OUTPUT"
+              echo "changelog_b64=$CHANGELOG_B64" >> "$GITHUB_OUTPUT"
+
+              {
+                echo "### Upstream Version Alignment Completed"
+                echo "- **Upstream commit:** \`${UPSTREAM_SHORT_SHA}\`"
+                echo "- **Aligned release version:** \`${UPSTREAM_RELEASE_TAG}\` (\`${VERSION_ALIGN_RESULT}\`)"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
             echo "Already up to date with $UPSTREAM_REPO ($UPSTREAM_SHORT_SHA)."
             echo "synced=false" >> "$GITHUB_OUTPUT"
             LAST_MERGE_AT="$(git log --grep='^chore: sync upstream Echo-Music' -n 1 --format=%cI || true)"
@@ -112,6 +227,7 @@ jobs:
               echo "### Upstream Sync Check"
               echo "- **Status:** Already up to date with upstream \`${UPSTREAM_SHORT_SHA}\`"
               echo "- **New upstream commits:** 0"
+              echo "- **Latest upstream release:** \`${UPSTREAM_RELEASE_TAG:-unknown}\`"
               echo "- **Force build:** \`${FORCE_BUILD}\`"
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -124,9 +240,6 @@ jobs:
           fi
           CHANGELOG_B64="$(printf '%s\n' "$CHANGELOG" | base64 -w 0)"
           echo "changelog_b64=$CHANGELOG_B64" >> "$GITHUB_OUTPUT"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           # Merge upstream preferring upstream changes for general content conflicts
           set +e
@@ -180,6 +293,14 @@ jobs:
             fi
           done
 
+          # If upstream published a newer stable release tag than what main's app/build.gradle.kts declares,
+          # align versionName and versionCode automatically before committing
+          VERSION_ALIGN_RESULT="$(align_version_with_upstream_release apply)"
+          if [[ "$VERSION_ALIGN_RESULT" == bumped:* ]]; then
+            echo "Aligned app/build.gradle.kts with upstream release ${UPSTREAM_RELEASE_TAG}: ${VERSION_ALIGN_RESULT}"
+            git add app/build.gradle.kts
+          fi
+
           git commit --allow-empty -m "chore: sync upstream Echo-Music (${UPSTREAM_SHORT_SHA})"
           LAST_MERGE_AT="$(git show -s --format=%cI HEAD)"
           git push origin "HEAD:${TARGET_BRANCH}"
@@ -192,6 +313,7 @@ jobs:
             echo "### Upstream Sync Completed"
             echo "- **Synced upstream commit:** \`${UPSTREAM_SHORT_SHA}\`"
             echo "- **Upstream commits merged:** ${COMMIT_COUNT}"
+            echo "- **Latest upstream release:** \`${UPSTREAM_RELEASE_TAG:-unknown}\` (\`${VERSION_ALIGN_RESULT}\`)"
             echo "- **Protected files preserved (${#PROTECTED_FILES[@]}):** Fork updater, Listen Together fixes, CrashHandler & sync workflow"
           } >> "$GITHUB_STEP_SUMMARY"
 
