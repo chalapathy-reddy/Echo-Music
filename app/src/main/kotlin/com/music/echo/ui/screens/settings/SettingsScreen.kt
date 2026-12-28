@@ -6,8 +6,12 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,8 +20,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,29 +33,47 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import com.music.innertube.utils.parseCookieString
 import echo.music.iad1tya.LocalPlayerAwareWindowInsets
 import echo.music.iad1tya.R
+import echo.music.iad1tya.constants.AccountEmailKey
+import echo.music.iad1tya.constants.AccountNameKey
+import echo.music.iad1tya.constants.InnerTubeCookieKey
 import echo.music.iad1tya.echomusic.updater.getUpdateAvailableState
 import echo.music.iad1tya.ui.component.IconButton
 import echo.music.iad1tya.ui.component.Material3SettingsGroup
 import echo.music.iad1tya.ui.component.Material3SettingsItem
 import echo.music.iad1tya.ui.screens.Screens
+import echo.music.iad1tya.ui.component.cyberpunkNeonBorder
+import echo.music.iad1tya.ui.theme.CyberpunkTextStyles
+import echo.music.iad1tya.ui.theme.NothingRed
+import echo.music.iad1tya.ui.theme.NothingTextStyles
+import echo.music.iad1tya.ui.theme.cyberpunk
+import echo.music.iad1tya.ui.theme.isCyberpunkTheme
+import echo.music.iad1tya.ui.theme.isNothingTheme
+import echo.music.iad1tya.ui.theme.nothing
 import echo.music.iad1tya.ui.utils.backToMain
+import echo.music.iad1tya.utils.rememberPreference
 
 private enum class SettingsCategory(val label: String) {
   ALL("All"),
   AUDIO("Audio & DSP"),
-  ACCOUNT("Account & Sync"),
+  ACCOUNT("Account"),
   PERSONALIZE("Personalize"),
   LIBRARY("Library"),
   SYSTEM("System"),
@@ -102,14 +126,24 @@ fun SettingsScreen(
   fun matches(vararg terms: String): Boolean =
     searchLower.isBlank() || terms.any { it.lowercase().contains(searchLower) }
 
+  val (innerTubeCookie) = rememberPreference(InnerTubeCookieKey, "")
+  val (accountName) = rememberPreference(AccountNameKey, "")
+  val (accountEmail) = rememberPreference(AccountEmailKey, "")
+  val isLoggedIn =
+    remember(innerTubeCookie) {
+      innerTubeCookie.isNotEmpty() && "SAPISID" in parseCookieString(innerTubeCookie)
+    }
+
   val accountItems = buildList {
     if (matches(accountText, accountDesc)) {
       add(
         Material3SettingsItem(
           isHighlighted = (highlightKey == accountText),
           icon = painterResource(R.drawable.account),
-          title = { Text(accountText) },
-          description = { Text(accountDesc) },
+          title = { Text(if (isLoggedIn) accountName.ifEmpty { accountText } else accountText) },
+          description = {
+            Text(if (isLoggedIn) accountEmail.ifEmpty { accountDesc } else accountDesc)
+          },
           onClick = { navController.navigate("settings/account") },
         ),
       )
@@ -125,6 +159,11 @@ fun SettingsScreen(
         ),
       )
     }
+  }
+
+  // Reachable elsewhere (Stats, the profile menu, the top bar, the Account page), so they only
+  // show up here when searching.
+  val searchOnlyItems = buildList {
     if (matches(listenTogetherText, listenTogetherDesc)) {
       add(
         Material3SettingsItem(
@@ -133,16 +172,6 @@ fun SettingsScreen(
           title = { Text(listenTogetherText) },
           description = { Text(listenTogetherDesc) },
           onClick = { navController.navigate(Screens.ListenTogether.route) },
-        ),
-      )
-    }
-    if (matches("listening summary", "history", "stats")) {
-      add(
-        Material3SettingsItem(
-          icon = painterResource(R.drawable.history),
-          title = { Text(stringResource(R.string.listening_summary)) },
-          description = { Text(stringResource(R.string.listening_summary_desc)) },
-          onClick = { navController.navigate("settings/listening_summary") },
         ),
       )
     }
@@ -184,7 +213,7 @@ fun SettingsScreen(
     if (matches("audio lab", "signal path", "reverb", "8d", "spatial", "dsp")) {
       add(
         Material3SettingsItem(
-          icon = painterResource(R.drawable.graphic_eq),
+          icon = painterResource(R.drawable.ic_audio_lab),
           title = { Text("Audio Lab & Signal Path") },
           description = { Text("Progenitor studio reverb, Spatial 8D orbit & live DSP chain") },
           onClick = { navController.navigate("settings/audio_lab") },
@@ -249,6 +278,16 @@ fun SettingsScreen(
   }
 
   val libraryItems = buildList {
+    if (matches("listening summary", "history", "stats")) {
+      add(
+        Material3SettingsItem(
+          icon = painterResource(R.drawable.history),
+          title = { Text(stringResource(R.string.listening_summary)) },
+          description = { Text(stringResource(R.string.listening_summary_desc)) },
+          onClick = { navController.navigate("settings/listening_summary") },
+        ),
+      )
+    }
     if (matches(contentText, contentDesc, "language", "country", "lyrics")) {
       add(
         Material3SettingsItem(
@@ -320,7 +359,20 @@ fun SettingsScreen(
         ),
       )
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && matches("supported links", "app linking")) {
+    if (matches("troubleshoot", "fix", "stuck", "not playing", "loading", "spotify")) {
+      add(
+        Material3SettingsItem(
+          isHighlighted = (highlightKey == "Troubleshoot"),
+          icon = painterResource(R.drawable.ic_troubleshoot),
+          title = { Text("Troubleshoot") },
+          description = { Text("Fix music stuck loading or not playing") },
+          onClick = { navController.navigate("settings/troubleshoot") },
+        ),
+      )
+    }
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && matches("supported links", "app linking")
+    ) {
       add(
         Material3SettingsItem(
           isHighlighted = (highlightKey == "supported links"),
@@ -364,9 +416,14 @@ fun SettingsScreen(
     }
   }
 
-  val allTopLevelItems = accountItems + audioItems + personalizeItems + libraryItems + systemItems
+  val allTopLevelItems =
+    accountItems + searchOnlyItems + audioItems + personalizeItems + libraryItems + systemItems
 
   val scrollState = rememberScrollState()
+  val isNothing = MaterialTheme.isNothingTheme
+  val tokens = MaterialTheme.nothing
+  val isCyberpunk = MaterialTheme.isCyberpunkTheme
+  val cyber = MaterialTheme.cyberpunk
   Column(
     Modifier.windowInsetsPadding(
         LocalPlayerAwareWindowInsets.current.only(WindowInsetsSides.Horizontal),
@@ -379,17 +436,63 @@ fun SettingsScreen(
         LocalPlayerAwareWindowInsets.current.only(WindowInsetsSides.Top),
       ),
     )
-    Text(
-      text = stringResource(R.string.settings),
-      style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.SemiBold),
-      color = MaterialTheme.colorScheme.onBackground,
-      modifier = Modifier.padding(start = 8.dp, top = 24.dp, bottom = 16.dp),
-    )
+    if (isCyberpunk) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.padding(start = 4.dp, top = 24.dp, bottom = 16.dp),
+      ) {
+        Box(modifier = Modifier.size(width = 4.dp, height = 22.dp).background(cyber.accentCyan))
+        Text(
+          text = "// ${stringResource(R.string.settings).uppercase()}",
+          style = CyberpunkTextStyles.displayHeader,
+          color = cyber.textPrimary,
+        )
+      }
+    } else if (isNothing) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.padding(start = 4.dp, top = 24.dp, bottom = 16.dp),
+      ) {
+        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(NothingRed))
+        Text(
+          text = stringResource(R.string.settings).uppercase(),
+          style = NothingTextStyles.displayHeader,
+          color = tokens.textPrimary,
+        )
+      }
+    } else {
+      Text(
+        text = stringResource(R.string.settings),
+        style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.SemiBold),
+        color = MaterialTheme.colorScheme.onBackground,
+        modifier = Modifier.padding(start = 8.dp, top = 24.dp, bottom = 16.dp),
+      )
+    }
 
     TextField(
       value = searchQuery,
       onValueChange = { searchQuery = it },
-      placeholder = { Text(stringResource(R.string.search)) },
+      placeholder = {
+        Text(
+          text =
+            if (isNothing || isCyberpunk) stringResource(R.string.search).uppercase()
+            else stringResource(R.string.search),
+          style =
+            when {
+              isCyberpunk -> CyberpunkTextStyles.monoTimer
+              isNothing -> NothingTextStyles.monoTimer
+              else -> MaterialTheme.typography.bodyLarge
+            },
+          color =
+            when {
+              isCyberpunk -> cyber.textSecondary
+              isNothing -> tokens.textSecondary
+              else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+      },
       leadingIcon = {
         Icon(
           imageVector = Icons.Rounded.Search,
@@ -403,14 +506,40 @@ fun SettingsScreen(
           }
         }
       },
-      shape = RoundedCornerShape(28.dp),
+      shape =
+        when {
+          isCyberpunk -> cyber.cardShape
+          isNothing -> CircleShape
+          else -> RoundedCornerShape(28.dp)
+        },
       colors =
         TextFieldDefaults.colors(
-          focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-          unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-          disabledIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+          focusedContainerColor =
+            when {
+              isCyberpunk -> cyber.surface2
+              isNothing -> tokens.surface2
+              else -> TextFieldDefaults.colors().focusedContainerColor
+            },
+          unfocusedContainerColor =
+            when {
+              isCyberpunk -> cyber.surface1
+              isNothing -> tokens.surface1
+              else -> TextFieldDefaults.colors().unfocusedContainerColor
+            },
+          focusedIndicatorColor = Color.Transparent,
+          unfocusedIndicatorColor = Color.Transparent,
+          disabledIndicatorColor = Color.Transparent,
         ),
-      modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 12.dp),
+      modifier =
+        Modifier.fillMaxWidth()
+          .padding(start = 4.dp, end = 4.dp, bottom = 12.dp)
+          .then(
+            when {
+              isCyberpunk -> Modifier.cyberpunkNeonBorder(cyber.cardShape, highlighted = true)
+              isNothing -> Modifier.border(1.dp, tokens.border, CircleShape)
+              else -> Modifier
+            }
+          ),
     )
 
     if (searchQuery.isEmpty()) {
@@ -422,10 +551,54 @@ fun SettingsScreen(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         SettingsCategory.entries.forEach { category ->
+          val isSelected = selectedCategory == category
           FilterChip(
-            selected = selectedCategory == category,
+            selected = isSelected,
             onClick = { selectedCategory = category },
-            label = { Text(category.label) },
+            shape =
+              when {
+                isCyberpunk -> cyber.pillShape
+                isNothing -> CircleShape
+                else -> FilterChipDefaults.shape
+              },
+            border =
+              when {
+                isCyberpunk ->
+                  BorderStroke(1.dp, if (isSelected) cyber.accentCyan else cyber.border)
+                isNothing ->
+                  BorderStroke(1.dp, if (isSelected) tokens.textPrimary else tokens.border)
+                else -> FilterChipDefaults.filterChipBorder(enabled = true, selected = isSelected)
+              },
+            colors =
+              when {
+                isCyberpunk ->
+                  FilterChipDefaults.filterChipColors(
+                    containerColor = cyber.surface1,
+                    labelColor = cyber.textSecondary,
+                    selectedContainerColor = cyber.accentCyan.copy(alpha = 0.2f),
+                    selectedLabelColor = cyber.accentCyan,
+                  )
+                isNothing ->
+                  FilterChipDefaults.filterChipColors(
+                    containerColor = tokens.surface1,
+                    labelColor = tokens.textSecondary,
+                    selectedContainerColor = tokens.textPrimary,
+                    selectedLabelColor = tokens.canvas,
+                  )
+                else -> FilterChipDefaults.filterChipColors()
+              },
+            label = {
+              Text(
+                text =
+                  if (isNothing || isCyberpunk) category.label.uppercase() else category.label,
+                style =
+                  when {
+                    isCyberpunk -> CyberpunkTextStyles.monoBadge.copy(fontSize = 11.sp)
+                    isNothing -> NothingTextStyles.monoBadge.copy(fontSize = 11.sp)
+                    else -> MaterialTheme.typography.labelLarge
+                  },
+              )
+            },
           )
         }
       }
@@ -479,6 +652,17 @@ fun SettingsScreen(
       }
     } else {
       if (
+        (selectedCategory == SettingsCategory.ALL || selectedCategory == SettingsCategory.ACCOUNT) &&
+          accountItems.isNotEmpty()
+      ) {
+        Material3SettingsGroup(
+          scrollState = scrollState,
+          items = accountItems,
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+      }
+
+      if (
         (selectedCategory == SettingsCategory.ALL || selectedCategory == SettingsCategory.AUDIO) &&
           audioItems.isNotEmpty()
       ) {
@@ -486,18 +670,6 @@ fun SettingsScreen(
           title = "Audio & Playback",
           scrollState = scrollState,
           items = audioItems,
-        )
-        Spacer(modifier = Modifier.height(16.dp))
-      }
-
-      if (
-        (selectedCategory == SettingsCategory.ALL || selectedCategory == SettingsCategory.ACCOUNT) &&
-          accountItems.isNotEmpty()
-      ) {
-        Material3SettingsGroup(
-          title = "Account & Sync",
-          scrollState = scrollState,
-          items = accountItems,
         )
         Spacer(modifier = Modifier.height(16.dp))
       }
@@ -515,8 +687,8 @@ fun SettingsScreen(
       }
 
       if (
-        (selectedCategory == SettingsCategory.ALL || selectedCategory == SettingsCategory.LIBRARY) &&
-          libraryItems.isNotEmpty()
+        (selectedCategory == SettingsCategory.ALL ||
+          selectedCategory == SettingsCategory.LIBRARY) && libraryItems.isNotEmpty()
       ) {
         Material3SettingsGroup(
           title = "Library & Data",
@@ -553,14 +725,32 @@ fun SettingsScreen(
         enter = androidx.compose.animation.fadeIn(),
         exit = androidx.compose.animation.fadeOut(),
       ) {
-        Text(text = stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
+        Text(
+          text =
+            if (isNothing) stringResource(R.string.settings).uppercase()
+            else stringResource(R.string.settings),
+          style =
+            if (isNothing) NothingTextStyles.screenTitle else MaterialTheme.typography.titleLarge,
+        )
       }
     },
     navigationIcon = {
-      IconButton(onClick = { navController.navigateUp() }, onLongClick = navController::backToMain) {
+      IconButton(
+        onClick = { navController.navigateUp() },
+        onLongClick = navController::backToMain,
+      ) {
         Icon(painterResource(R.drawable.arrow_back), contentDescription = null)
       }
     },
+    colors =
+      if (isNothing) {
+        TopAppBarDefaults.topAppBarColors(
+          containerColor = tokens.canvas,
+          scrolledContainerColor = tokens.canvas,
+        )
+      } else {
+        TopAppBarDefaults.topAppBarColors()
+      },
     scrollBehavior = scrollBehavior,
   )
 }

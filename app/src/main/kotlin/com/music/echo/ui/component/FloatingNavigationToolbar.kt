@@ -5,14 +5,12 @@ package echo.music.iad1tya.ui.component
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColor
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -53,7 +51,6 @@ import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -87,6 +84,13 @@ import echo.music.iad1tya.R
 import echo.music.iad1tya.constants.MiniPlayerHeight
 import echo.music.iad1tya.constants.NavigationBarHeight
 import echo.music.iad1tya.ui.screens.Screens
+import echo.music.iad1tya.ui.theme.CyberpunkTextStyles
+import echo.music.iad1tya.ui.theme.NothingRed
+import echo.music.iad1tya.ui.theme.NothingTextStyles
+import echo.music.iad1tya.ui.theme.cyberpunk
+import echo.music.iad1tya.ui.theme.isCyberpunkTheme
+import echo.music.iad1tya.ui.theme.isNothingTheme
+import echo.music.iad1tya.ui.theme.nothing
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -118,36 +122,60 @@ fun FloatingNavigationToolbar(
   isSelected: (Screens) -> Boolean,
   onItemClick: (Screens, Boolean) -> Unit,
 ) {
+  val isNothing = MaterialTheme.isNothingTheme
+  val tokens = MaterialTheme.nothing
+  val isCyberpunk = MaterialTheme.isCyberpunkTheme
+  val cyber = MaterialTheme.cyberpunk
   val toolbarContainerColor =
-    if (pureBlack) Color.Black else MaterialTheme.colorScheme.surfaceContainerHigh
+    when {
+      isCyberpunk -> cyber.surface1
+      isNothing -> tokens.surface1
+      pureBlack -> Color.Black
+      else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
   val toolbarColors =
     FloatingToolbarDefaults.standardFloatingToolbarColors(
       toolbarContainerColor = androidx.compose.ui.graphics.Color.Transparent,
     )
 
-  val outlineColor = androidx.compose.material3.MaterialTheme.colorScheme.outline
+  val outlineColor =
+    when {
+      isCyberpunk -> cyber.glowBorder
+      isNothing -> tokens.border
+      else -> MaterialTheme.colorScheme.outline
+    }
+  val toolbarShape =
+    if (isCyberpunk) cyber.cardShape
+    else androidx.compose.foundation.shape.RoundedCornerShape(percent = 50)
   val glassConfig = LocalGlassEffectConfig.current
-  val useGlass = glassConfig.isEnabledFor(GlassComponent.NAV_BAR)
+  val useGlass = !isNothing && !isCyberpunk && glassConfig.isEnabledFor(GlassComponent.NAV_BAR)
 
   val toolbarModifier =
     if (useGlass) {
-        androidx.compose.ui.Modifier.clip(
-            androidx.compose.foundation.shape.RoundedCornerShape(percent = 50),
-          )
+        androidx.compose.ui.Modifier.clip(toolbarShape)
           .liquidGlass(
             config = glassConfig,
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(percent = 50),
+            shape = toolbarShape,
           )
       } else {
-        androidx.compose.ui.Modifier.clip(
-            androidx.compose.foundation.shape.RoundedCornerShape(percent = 50),
+        androidx.compose.ui.Modifier
+          .then(
+            if (isCyberpunk) Modifier.cyberpunkNeonBorder(toolbarShape, highlighted = true)
+            else Modifier
           )
+          .clip(toolbarShape)
           .background(toolbarContainerColor)
       }
-      .border(
-        1.dp,
-        outlineColor.copy(alpha = 0.3f),
-        androidx.compose.foundation.shape.RoundedCornerShape(percent = 50),
+      .then(
+        if (!isCyberpunk) {
+          Modifier.border(
+            1.dp,
+            if (isNothing) outlineColor else outlineColor.copy(alpha = 0.3f),
+            toolbarShape,
+          )
+        } else {
+          Modifier
+        }
       )
 
   val hasOverflowMenu =
@@ -198,8 +226,7 @@ fun FloatingNavigationToolbar(
                 .width(currentWidth)
                 .height(currentHeight)
             } else {
-              Modifier.graphicsLayer { translationX = expandedXOffset.toPx() }
-                .widthIn(max = 480.dp)
+              Modifier.graphicsLayer { translationX = expandedXOffset.toPx() }.widthIn(max = 480.dp)
             })
             .then(toolbarModifier),
         contentAlignment = Alignment.CenterStart,
@@ -430,24 +457,34 @@ fun FloatingToolbarOverflowMenuButton(
     )
 
     if (showSheet) {
+      val isNothingSheet = MaterialTheme.isNothingTheme
+      val sheetTokens = MaterialTheme.nothing
       ModalBottomSheet(
         onDismissRequest = { showSheet = false },
         sheetState = sheetState,
         dragHandle = { BottomSheetDefaults.DragHandle() },
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor =
+          if (isNothingSheet) sheetTokens.surface1 else MaterialTheme.colorScheme.surfaceContainer,
       ) {
         Column(
           modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 32.dp),
           verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
           Text(
-            text = stringResource(R.string.more_options),
+            text =
+              if (isNothingSheet) stringResource(R.string.more_options).uppercase()
+              else stringResource(R.string.more_options),
             style =
-              MaterialTheme.typography.headlineSmall.copy(
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-              ),
-            color = MaterialTheme.colorScheme.onSurface,
+              if (isNothingSheet) {
+                NothingTextStyles.sectionHeader.copy(fontSize = 16.sp)
+              } else {
+                MaterialTheme.typography.headlineSmall.copy(
+                  fontWeight = FontWeight.Bold,
+                  letterSpacing = 0.5.sp,
+                )
+              },
+            color =
+              if (isNothingSheet) sheetTokens.textPrimary else MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
           )
@@ -502,17 +539,10 @@ fun FloatingToolbarOverflowMenuButton(
                       title = { Text(stringResource(R.string.shuffle)) },
                       icon = painterResource(shuffleIconRes),
                       trailingContent = {
-                        Switch(
+                        EchoSwitch(
                           checked = shuffleEnabled,
                           onCheckedChange = { onShuffleClick() },
-                          modifier = Modifier.scale(0.8f),
-                          colors =
-                            androidx.compose.material3.SwitchDefaults.colors(
-                              checkedThumbColor = MaterialTheme.colorScheme.surface,
-                              checkedTrackColor = MaterialTheme.colorScheme.onSurface,
-                              uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                              uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ),
+                          modifier = Modifier.scale(0.85f),
                         )
                       },
                       onClick = { onShuffleClick() },
@@ -619,25 +649,41 @@ private fun FloatingNavigationToolbarItem(
           onLongClick = onLongClick,
         )
         .widthIn(min = 48.dp)
-        .padding(horizontal = horizontalPadding, vertical = 12.dp),
+        .padding(
+          horizontal = horizontalPadding,
+          vertical = if (MaterialTheme.isNothingTheme) 8.dp else 12.dp,
+        ),
     horizontalArrangement = Arrangement.Center,
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    Crossfade(
-      targetState = selected,
-      animationSpec =
-        spring(
-          dampingRatio = Spring.DampingRatioNoBouncy,
-          stiffness = Spring.StiffnessMediumLow,
-        ),
-      label = "iconCrossfade",
-      modifier = Modifier.scale(iconScale),
-    ) { isSelected ->
-      Icon(
-        painter = painterResource(if (isSelected) screen.iconIdActive else screen.iconIdInactive),
-        contentDescription = stringResource(screen.titleId),
-        tint = contentColor,
-      )
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+      Crossfade(
+        targetState = selected,
+        animationSpec =
+          spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+          ),
+        label = "iconCrossfade",
+        modifier = Modifier.scale(iconScale),
+      ) { isSelected ->
+        Icon(
+          painter = painterResource(if (isSelected) screen.iconIdActive else screen.iconIdInactive),
+          contentDescription = stringResource(screen.titleId),
+          tint = contentColor,
+        )
+      }
+      if (MaterialTheme.isCyberpunkTheme && selected) {
+        Spacer(modifier = Modifier.size(2.dp))
+        Box(
+          modifier = Modifier.size(width = 10.dp, height = 2.dp).background(MaterialTheme.cyberpunk.accentCyan),
+        )
+      } else if (MaterialTheme.isNothingTheme && selected) {
+        Spacer(modifier = Modifier.size(2.dp))
+        Box(
+          modifier = Modifier.size(4.dp).clip(CircleShape).background(NothingRed),
+        )
+      }
     }
 
     AnimatedVisibility(
@@ -676,9 +722,17 @@ private fun FloatingNavigationToolbarItem(
       Row(verticalAlignment = Alignment.CenterVertically) {
         Spacer(modifier = Modifier.size(8.dp))
         Text(
-          text = stringResource(screen.titleId),
+          text =
+            if (MaterialTheme.isNothingTheme || MaterialTheme.isCyberpunkTheme)
+              stringResource(screen.titleId).uppercase()
+            else stringResource(screen.titleId),
           color = contentColor,
-          style = MaterialTheme.typography.labelLarge,
+          style =
+            when {
+              MaterialTheme.isCyberpunkTheme -> CyberpunkTextStyles.monoBadge.copy(fontSize = 11.sp)
+              MaterialTheme.isNothingTheme -> NothingTextStyles.monoBadge.copy(fontSize = 11.sp)
+              else -> MaterialTheme.typography.labelLarge
+            },
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
@@ -689,36 +743,57 @@ private fun FloatingNavigationToolbarItem(
 
 @Composable
 private fun floatingToolbarContainerColor(pureBlack: Boolean): Color {
-  return if (pureBlack) {
-    Color.Black
-  } else {
-    MaterialTheme.colorScheme.surfaceContainer
+  return when {
+    MaterialTheme.isCyberpunkTheme -> MaterialTheme.cyberpunk.surface1
+    MaterialTheme.isNothingTheme -> MaterialTheme.nothing.surface1
+    pureBlack -> Color.Black
+    else -> MaterialTheme.colorScheme.surfaceContainer
   }
 }
 
 @Composable
 private fun floatingToolbarFabContainerColor(pureBlack: Boolean): Color {
-  return MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
+  return when {
+    MaterialTheme.isCyberpunkTheme -> MaterialTheme.cyberpunk.surface2
+    MaterialTheme.isNothingTheme -> MaterialTheme.nothing.surface2
+    else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
+  }
 }
 
 @Composable
 private fun floatingToolbarFabContentColor(pureBlack: Boolean): Color {
-  return MaterialTheme.colorScheme.onSurface
+  return when {
+    MaterialTheme.isCyberpunkTheme -> MaterialTheme.cyberpunk.accentCyan
+    MaterialTheme.isNothingTheme -> MaterialTheme.nothing.textPrimary
+    else -> MaterialTheme.colorScheme.onSurface
+  }
 }
 
 @Composable
 private fun floatingToolbarSelectedItemContainerColor(pureBlack: Boolean): Color {
-  return MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
+  return when {
+    MaterialTheme.isCyberpunkTheme -> MaterialTheme.cyberpunk.accentCyan.copy(alpha = 0.16f)
+    MaterialTheme.isNothingTheme -> MaterialTheme.nothing.surface2
+    else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
+  }
 }
 
 @Composable
 private fun floatingToolbarSelectedItemContentColor(pureBlack: Boolean): Color {
-  return MaterialTheme.colorScheme.onSurface
+  return when {
+    MaterialTheme.isCyberpunkTheme -> MaterialTheme.cyberpunk.accentCyan
+    MaterialTheme.isNothingTheme -> MaterialTheme.nothing.textPrimary
+    else -> MaterialTheme.colorScheme.onSurface
+  }
 }
 
 @Composable
 private fun floatingToolbarItemContentColor(pureBlack: Boolean): Color {
-  return MaterialTheme.colorScheme.onSurfaceVariant
+  return when {
+    MaterialTheme.isCyberpunkTheme -> MaterialTheme.cyberpunk.textSecondary
+    MaterialTheme.isNothingTheme -> MaterialTheme.nothing.textSecondary
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
+  }
 }
 
 @Composable

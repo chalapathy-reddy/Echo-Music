@@ -18,6 +18,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -43,7 +44,6 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -89,6 +89,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import echo.music.iad1tya.ui.component.cyberpunkScanlines
+import echo.music.iad1tya.ui.theme.cyberpunk
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
@@ -116,6 +118,7 @@ import androidx.core.util.Consumer
 import androidx.core.view.WindowCompat
 import androidx.datastore.preferences.core.edit
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.coroutineScope
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -143,6 +146,7 @@ import echo.music.iad1tya.constants.AiRecommendationsKey
 import echo.music.iad1tya.constants.AlbumArtThemeRecoloringKey
 import echo.music.iad1tya.constants.AppBarHeight
 import echo.music.iad1tya.constants.AppLanguageKey
+import echo.music.iad1tya.constants.CollapseNavBarOnScrollKey
 import echo.music.iad1tya.constants.DarkModeKey
 import echo.music.iad1tya.constants.DefaultOpenTabKey
 import echo.music.iad1tya.constants.DisableScreenshotKey
@@ -151,6 +155,7 @@ import echo.music.iad1tya.constants.FloatingToolbarBottomPadding
 import echo.music.iad1tya.constants.FloatingToolbarHorizontalPadding
 import echo.music.iad1tya.constants.IsMonochromeThemeKey
 import echo.music.iad1tya.constants.LastAiRecommendationUpdateDayKey
+import echo.music.iad1tya.constants.LaunchIntroKey
 import echo.music.iad1tya.constants.LiquidGlassBlurRadiusKey
 import echo.music.iad1tya.constants.LiquidGlassChromaticAberrationKey
 import echo.music.iad1tya.constants.LiquidGlassDepthEffectKey
@@ -177,7 +182,6 @@ import echo.music.iad1tya.constants.PureBlackKey
 import echo.music.iad1tya.constants.SYSTEM_DEFAULT
 import echo.music.iad1tya.constants.SelectedThemeColorKey
 import echo.music.iad1tya.constants.StopMusicOnTaskClearKey
-import echo.music.iad1tya.constants.CollapseNavBarOnScrollKey
 import echo.music.iad1tya.constants.UseFloatingNavBarKey
 import echo.music.iad1tya.constants.UseNewMiniPlayerDesignKey
 import echo.music.iad1tya.db.MusicDatabase
@@ -199,6 +203,7 @@ import echo.music.iad1tya.playback.queues.YouTubeQueue
 import echo.music.iad1tya.ui.component.*
 import echo.music.iad1tya.ui.component.AppFloatingNavBar
 import echo.music.iad1tya.ui.component.GlassEffectConfig
+import echo.music.iad1tya.ui.component.LaunchIntro
 import echo.music.iad1tya.ui.component.LocalAppBackdrop
 import echo.music.iad1tya.ui.component.LocalGlassEffectConfig
 import echo.music.iad1tya.ui.component.RingtoneProgressDialog
@@ -218,8 +223,12 @@ import echo.music.iad1tya.ui.screens.settings.NavigationTab
 import echo.music.iad1tya.ui.screens.settings.RingtoneViewModel
 import echo.music.iad1tya.ui.theme.ColorSaver
 import echo.music.iad1tya.ui.theme.DefaultThemeColor
+import echo.music.iad1tya.ui.theme.NothingRed
+import echo.music.iad1tya.ui.theme.NothingTextStyles
 import echo.music.iad1tya.ui.theme.echomusicTheme
 import echo.music.iad1tya.ui.theme.extractThemeColor
+import echo.music.iad1tya.ui.theme.isNothingTheme
+import echo.music.iad1tya.ui.theme.nothing
 import echo.music.iad1tya.ui.utils.appBarScrollBehavior
 import echo.music.iad1tya.ui.utils.resetHeightOffset
 import echo.music.iad1tya.utils.SyncUtils
@@ -288,6 +297,16 @@ class MainActivity : ComponentActivity() {
 
   private var playerConnection by mutableStateOf<PlayerConnection?>(null)
 
+  /** Shows and hides the launch intro; set in onCreate. */
+  private var launchIntroState = MutableTransitionState(false)
+
+  /**
+   * Whether the launch intro is on screen, also while it fades out. Startup dialogs and prompts
+   * wait until it is false.
+   */
+  private val launchIntroShowing: Boolean
+    get() = launchIntroState.currentState || launchIntroState.targetState
+
   /** Voice requests seen so far; only the latest one may start playback. */
   private var voiceRequestCount = 0
 
@@ -329,6 +348,12 @@ class MainActivity : ComponentActivity() {
   override fun onStart() {
     super.onStart()
 
+    if (!launchIntroShowing) requestNotificationPermission()
+
+    bindService(Intent(this, MusicService::class.java), serviceConnection, BIND_AUTO_CREATE)
+  }
+
+  private fun requestNotificationPermission() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       if (
         ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -341,13 +366,43 @@ class MainActivity : ComponentActivity() {
         )
       }
     }
+  }
 
-    bindService(Intent(this, MusicService::class.java), serviceConnection, BIND_AUTO_CREATE)
+  /**
+   * The intro plays only when the app is opened from its launcher icon, not from a link, widget,
+   * shortcut or notification, and not when the system's animations are turned off.
+   */
+  private fun shouldPlayLaunchIntro(intent: Intent?): Boolean {
+    if (
+      intent == null ||
+        intent.action != Intent.ACTION_MAIN ||
+        !intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+    ) {
+      return false
+    }
+    if (!dataStore.get(LaunchIntroKey, false)) return false
+    val animatorScale =
+      android.provider.Settings.Global.getFloat(
+        contentResolver,
+        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+        1f,
+      )
+    return animatorScale > 0f
+  }
+
+  private fun onLaunchIntroGone() {
+    // When the app was left during the intro, onStart asks once it is back.
+    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) requestNotificationPermission()
   }
 
   override fun onStop() {
     unbindService(serviceConnection)
     super.onStop()
+  }
+
+  override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+    com.dpi.DensityScaler.onConfigurationChanged(this, newConfig)
+    super.onConfigurationChanged(newConfig)
   }
 
   override fun onDestroy() {
@@ -502,13 +557,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    val playLaunchIntro = savedInstanceState == null && shouldPlayLaunchIntro(intent)
+    launchIntroState = MutableTransitionState(playLaunchIntro)
+
     setContent {
-      echomusicApp(
-        playerConnection = playerConnection,
-        database = database,
-        downloadUtil = downloadUtil,
-        syncUtils = syncUtils,
-      )
+      Box(modifier = Modifier.fillMaxSize()) {
+        echomusicApp(
+          playerConnection = playerConnection,
+          database = database,
+          downloadUtil = downloadUtil,
+          syncUtils = syncUtils,
+        )
+        // Over the app, which loads underneath, then fades out to show it.
+        AnimatedVisibility(
+          visibleState = launchIntroState,
+          enter = fadeIn(),
+          exit = fadeOut(animationSpec = tween(durationMillis = 300)),
+        ) {
+          LaunchIntro(onFinished = { launchIntroState.targetState = false })
+        }
+        if (playLaunchIntro) {
+          LaunchedEffect(Unit) {
+            snapshotFlow { launchIntroShowing }.first { !it }
+            onLaunchIntroGone()
+          }
+        }
+      }
     }
   }
 
@@ -704,7 +778,16 @@ class MainActivity : ComponentActivity() {
     LaunchedEffect(useDarkTheme) { setSystemBarAppearance(useDarkTheme) }
 
     val pureBlackEnabled by rememberPreference(PureBlackKey, defaultValue = false)
-    val pureBlack = remember(pureBlackEnabled, useDarkTheme) { pureBlackEnabled && useDarkTheme }
+    val isNothingTheme by rememberPreference(IsNothingThemeKey, defaultValue = false)
+    val isCyberpunkTheme by
+      rememberPreference(
+        echo.music.iad1tya.constants.IsCyberpunkThemeKey,
+        defaultValue = false,
+      )
+    val pureBlack =
+      remember(pureBlackEnabled, useDarkTheme, isNothingTheme, isCyberpunkTheme) {
+        (pureBlackEnabled || isNothingTheme || isCyberpunkTheme) && useDarkTheme
+      }
     val isMonochrome by rememberPreference(IsMonochromeThemeKey, defaultValue = false)
 
     val (selectedThemeColorInt) =
@@ -719,9 +802,17 @@ class MainActivity : ComponentActivity() {
       enableAlbumArtThemeRecoloring,
       isEffectivelyPlaying,
       selectedThemeColor,
+      isNothingTheme,
+      isCyberpunkTheme,
     ) {
       val connection = playerConnection
-      if (!enableAlbumArtThemeRecoloring || !isEffectivelyPlaying || connection == null) {
+      if (
+        isNothingTheme ||
+          isCyberpunkTheme ||
+          !enableAlbumArtThemeRecoloring ||
+          !isEffectivelyPlaying ||
+          connection == null
+      ) {
         themeColor = selectedThemeColor
         return@LaunchedEffect
       }
@@ -761,36 +852,52 @@ class MainActivity : ComponentActivity() {
       darkTheme = useDarkTheme,
       pureBlack = pureBlack,
       isMonochrome = isMonochrome,
+      isNothingTheme = isNothingTheme,
+      isCyberpunkTheme = isCyberpunkTheme,
       themeColor = themeColor,
     ) {
       val hapticHelper = rememberHapticHelper()
 
-      if (showUpdateDialog) {
-        echo.music.iad1tya.echomusic.component.UpdateAvailableDialog(
-          version = availableUpdateVersion,
-          changelog = availableUpdateChangelog,
-          description = availableUpdateDescription,
-          onDismiss = { showUpdateDialog = false },
-        )
-      } else {
-        whatsNewInfo?.let { info ->
-          echo.music.iad1tya.echomusic.updater.WhatsNewDialog(
-            version = BuildConfig.VERSION_NAME,
-            info = info,
-            onDismiss = {
-              echo.music.iad1tya.echomusic.updater.saveLastSeenChangelogVersion(
-                context,
-                BuildConfig.VERSION_NAME,
-              )
-              whatsNewInfo = null
-            },
+      // Dialogs wait for the launch intro so they don't open on top of it.
+      if (!launchIntroShowing) {
+        if (showUpdateDialog) {
+          echo.music.iad1tya.echomusic.component.UpdateAvailableDialog(
+            version = availableUpdateVersion,
+            changelog = availableUpdateChangelog,
+            description = availableUpdateDescription,
+            onDismiss = { showUpdateDialog = false },
           )
+        } else {
+          whatsNewInfo?.let { info ->
+            echo.music.iad1tya.echomusic.updater.WhatsNewDialog(
+              version = BuildConfig.VERSION_NAME,
+              info = info,
+              onDismiss = {
+                echo.music.iad1tya.echomusic.updater.saveLastSeenChangelogVersion(
+                  context,
+                  BuildConfig.VERSION_NAME,
+                )
+                whatsNewInfo = null
+              },
+            )
+          }
         }
       }
+      val nothingTokens = MaterialTheme.nothing
+      val cyberTokens = MaterialTheme.cyberpunk
+      val scanlineModifier = if (isCyberpunkTheme) Modifier.cyberpunkScanlines() else Modifier
       BoxWithConstraints(
         modifier =
           Modifier.fillMaxSize()
-            .background(if (pureBlack) Color.Black else MaterialTheme.colorScheme.surface)
+            .background(
+              when {
+                isCyberpunkTheme -> cyberTokens.canvas
+                isNothingTheme -> nothingTokens.canvas
+                pureBlack -> Color.Black
+                else -> MaterialTheme.colorScheme.surface
+              },
+            )
+            .then(scanlineModifier)
             .pointerInput(hapticHelper) {
               if (hapticHelper.masterEnabled && hapticHelper.clickEnabled) {
                 awaitPointerEventScope {
@@ -1112,7 +1219,10 @@ class MainActivity : ComponentActivity() {
               playerBottomSheetState.dismiss()
             }
           } else {
-            if (playerBottomSheetState.isDismissed) {
+            // Restored with its player open, the activity starts to dismiss it while it has no song
+            // yet. With the service already playing (started by the car) the song comes before that
+            // animation is over, and the player stayed hidden for the whole session.
+            if (playerBottomSheetState.isDismissedOrDismissing) {
               playerBottomSheetState.collapseSoft()
             }
           }
@@ -1207,7 +1317,12 @@ class MainActivity : ComponentActivity() {
         val showHistoryButton =
           remember(pauseListenHistory, eventCount) { !(pauseListenHistory && eventCount == 0) }
 
-        val baseBg = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surfaceContainer
+        val baseBg =
+          when {
+            isNothingTheme -> nothingTokens.canvas
+            pureBlack -> Color.Black
+            else -> MaterialTheme.colorScheme.surfaceContainer
+          }
 
         val (liquidGlassGlobalEnabled) =
           rememberPreference(LiquidGlassGlobalEnabledKey, defaultValue = false)
@@ -1237,6 +1352,7 @@ class MainActivity : ComponentActivity() {
 
         val glassEffectConfig =
           remember(
+            isNothingTheme,
             liquidGlassGlobalEnabled,
             useFloatingNavBar,
             liquidGlassVibrancy,
@@ -1252,25 +1368,34 @@ class MainActivity : ComponentActivity() {
             liquidGlassMiniPlayerEnabled,
             liquidGlassNavBarEnabled,
           ) {
-            GlassEffectConfig(
-              globalEnabled = liquidGlassGlobalEnabled,
-              vibrancy = liquidGlassVibrancy,
-              blurRadius = liquidGlassBlurRadius,
-              lensHeight = liquidGlassLensHeight,
-              lensAmount = liquidGlassLensAmount,
-              chromaticAberration = liquidGlassChromaticAberration,
-              depthEffect = liquidGlassDepthEffect,
-              surfaceTintColor =
-                if (liquidGlassSurfaceTintColorInt == 0) Color.Unspecified
-                else Color(liquidGlassSurfaceTintColorInt),
-              surfaceOpacity = liquidGlassSurfaceOpacity,
-              textColor =
-                if (liquidGlassTextColorInt == 0) Color.Unspecified
-                else Color(liquidGlassTextColorInt),
-              playerEnabled = liquidGlassPlayerEnabled,
-              miniPlayerEnabled = liquidGlassMiniPlayerEnabled,
-              navBarEnabled = liquidGlassNavBarEnabled,
-            )
+            if (isNothingTheme) {
+              GlassEffectConfig(
+                globalEnabled = false,
+                playerEnabled = false,
+                miniPlayerEnabled = false,
+                navBarEnabled = false,
+              )
+            } else {
+              GlassEffectConfig(
+                globalEnabled = liquidGlassGlobalEnabled,
+                vibrancy = liquidGlassVibrancy,
+                blurRadius = liquidGlassBlurRadius,
+                lensHeight = liquidGlassLensHeight,
+                lensAmount = liquidGlassLensAmount,
+                chromaticAberration = liquidGlassChromaticAberration,
+                depthEffect = liquidGlassDepthEffect,
+                surfaceTintColor =
+                  if (liquidGlassSurfaceTintColorInt == 0) Color.Unspecified
+                  else Color(liquidGlassSurfaceTintColorInt),
+                surfaceOpacity = liquidGlassSurfaceOpacity,
+                textColor =
+                  if (liquidGlassTextColorInt == 0) Color.Unspecified
+                  else Color(liquidGlassTextColorInt),
+                playerEnabled = liquidGlassPlayerEnabled,
+                miniPlayerEnabled = liquidGlassMiniPlayerEnabled,
+                navBarEnabled = liquidGlassNavBarEnabled,
+              )
+            }
           }
 
         val appBackdrop = rememberLayerBackdrop {
@@ -1319,7 +1444,11 @@ class MainActivity : ComponentActivity() {
           LocalRingtoneViewModel provides ringtoneViewModel,
           LocalDatabase provides database,
           LocalContentColor provides
-            if (pureBlack) Color.White else contentColorFor(MaterialTheme.colorScheme.surface),
+            when {
+              isNothingTheme -> nothingTokens.textPrimary
+              pureBlack -> Color.White
+              else -> contentColorFor(MaterialTheme.colorScheme.surface)
+            },
           LocalPlayerConnection provides playerConnection,
           LocalPlayerAwareWindowInsets provides playerAwareWindowInsets,
           LocalDownloadUtil provides downloadUtil,
@@ -1339,14 +1468,31 @@ class MainActivity : ComponentActivity() {
                 Row {
                   TopAppBar(
                     title = {
-                      Text(
-                        text = currentTitle,
-                        style =
-                          MaterialTheme.typography.titleLarge.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 24.sp,
-                          ),
-                      )
+                      if (isNothingTheme) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement =
+                            androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                        ) {
+                          Box(
+                            modifier = Modifier.size(7.dp).clip(CircleShape).background(NothingRed),
+                          )
+                          Text(
+                            text = currentTitle.uppercase(),
+                            style = NothingTextStyles.screenTitle,
+                            color = nothingTokens.textPrimary,
+                          )
+                        }
+                      } else {
+                        Text(
+                          text = currentTitle,
+                          style =
+                            MaterialTheme.typography.titleLarge.copy(
+                              fontWeight = FontWeight.Bold,
+                              fontSize = 24.sp,
+                            ),
+                        )
+                      }
                     },
                     actions = {
                       if (showHistoryButton) {
@@ -1402,26 +1548,38 @@ class MainActivity : ComponentActivity() {
                           modifier = Modifier.size(34.dp),
                           contentAlignment = Alignment.Center,
                         ) {
-                          // Light Red Story / Wrapped Ring with slight gentle animation
-                          Box(
-                            modifier =
-                              Modifier.fillMaxSize()
-                                .rotate(profileRingAngle)
-                                .border(
-                                  width = 2.dp,
-                                  brush =
-                                    Brush.sweepGradient(
-                                      listOf(
-                                        Color(0xFFFF5252).copy(alpha = profileRingAlpha),
-                                        Color(0xFFFF7A8A).copy(alpha = profileRingAlpha * 0.85f),
-                                        Color(0xFFFF8E9E).copy(alpha = profileRingAlpha),
-                                        Color(0xFFFF6B6B).copy(alpha = profileRingAlpha * 0.9f),
-                                        Color(0xFFFF5252).copy(alpha = profileRingAlpha),
+                          if (isNothingTheme) {
+                            Box(
+                              modifier =
+                                Modifier.fillMaxSize()
+                                  .border(
+                                    width = 1.dp,
+                                    color = nothingTokens.border,
+                                    shape = CircleShape,
+                                  ),
+                            )
+                          } else {
+                            // Light Red Story / Wrapped Ring with slight gentle animation
+                            Box(
+                              modifier =
+                                Modifier.fillMaxSize()
+                                  .rotate(profileRingAngle)
+                                  .border(
+                                    width = 2.dp,
+                                    brush =
+                                      Brush.sweepGradient(
+                                        listOf(
+                                          Color(0xFFFF5252).copy(alpha = profileRingAlpha),
+                                          Color(0xFFFF7A8A).copy(alpha = profileRingAlpha * 0.85f),
+                                          Color(0xFFFF8E9E).copy(alpha = profileRingAlpha),
+                                          Color(0xFFFF6B6B).copy(alpha = profileRingAlpha * 0.9f),
+                                          Color(0xFFFF5252).copy(alpha = profileRingAlpha),
+                                        ),
                                       ),
-                                    ),
-                                  shape = CircleShape,
-                                ),
-                          )
+                                    shape = CircleShape,
+                                  ),
+                            )
+                          }
                           if (accountImageUrl != null) {
                             AsyncImage(
                               model = accountImageUrl,
@@ -1442,8 +1600,12 @@ class MainActivity : ComponentActivity() {
                     scrollBehavior = topAppBarScrollBehavior,
                     colors =
                       TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        containerColor =
+                          if (isNothingTheme) nothingTokens.canvas
+                          else MaterialTheme.colorScheme.surface,
+                        scrolledContainerColor =
+                          if (isNothingTheme) nothingTokens.canvas
+                          else MaterialTheme.colorScheme.surfaceContainer,
                         titleContentColor = MaterialTheme.colorScheme.onSurface,
                         actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         navigationIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1857,9 +2019,15 @@ class MainActivity : ComponentActivity() {
                   modifier =
                     Modifier.then(
                         if (
-                          glassEffectConfig.isEnabledFor(echo.music.iad1tya.ui.component.GlassComponent.NAV_BAR) ||
-                            glassEffectConfig.isEnabledFor(echo.music.iad1tya.ui.component.GlassComponent.MINI_PLAYER) ||
-                            glassEffectConfig.isEnabledFor(echo.music.iad1tya.ui.component.GlassComponent.PLAYER)
+                          glassEffectConfig.isEnabledFor(
+                            echo.music.iad1tya.ui.component.GlassComponent.NAV_BAR,
+                          ) ||
+                            glassEffectConfig.isEnabledFor(
+                              echo.music.iad1tya.ui.component.GlassComponent.MINI_PLAYER,
+                            ) ||
+                            glassEffectConfig.isEnabledFor(
+                              echo.music.iad1tya.ui.component.GlassComponent.PLAYER,
+                            )
                         ) {
                           Modifier.layerBackdrop(appBackdrop)
                         } else {
@@ -2008,7 +2176,7 @@ class MainActivity : ComponentActivity() {
             )
           }
 
-          if (showWelcomeDialog) {
+          if (showWelcomeDialog && !launchIntroShowing) {
             WelcomeDialog(
               onDismissRequest = {
                 showWelcomeDialog = false
